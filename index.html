@@ -1,0 +1,1218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chrono-Weave</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#07060c;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{display:block;background:#000;outline:none;cursor:default}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="1280" height="720" tabindex="0"></canvas></div>
+<script>
+'use strict';
+/* =====================================================================
+   CHRONO-WEAVE — "Two timelines. One thread. Stitch reality before it unravels."
+   Single-file HTML5 canvas prototype.
+   Sections: 1 constants · 2 input/audio/save · 3 levels · 4 game state
+             5 physics · 6 abilities · 7 entities · 8 rendering · 9 screens · 10 loop
+   ===================================================================== */
+
+/* ---------- 1. CONSTANTS & UTILS ---------- */
+const W=1280,H=720,TS=32,HUD_H=92,SEAM=8,VIEW_W=(W-SEAM)/2,VIEW_H=H-HUD_H;
+const GRAV=1800,JUMP=650,RUN=230,DASH=740,DASH_T=0.28;
+const DECAY_SECONDS=720;          // 12-minute Decay Timer per sector
+const RESCUE_SECONDS=8;           // Soul-Thread rescue window
+const TETHER_TILES=16;            // max Soul-Thread length
+const PARADOX_WINDOW=2.0, PARADOX_RANGE=340, PARADOX_RADIUS=330;
+const C={amber:'#ffb347',gold:'#ffd76a',bronze:'#c8742a',fire:'#ff7a2f',cyan:'#4fe3ff',indigo:'#3b2f8f',violet:'#a45bff',thread:'#ffe08a'};
+const FONT_UI='"Trebuchet MS","Segoe UI",system-ui,sans-serif';
+const FONT_T='"Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif';
+const clamp=(v,a,b)=>v<a?a:v>b?b:v, lerp=(a,b,t)=>a+(b-a)*t;
+const rnd=(a=1,b)=>b===undefined?Math.random()*a:a+Math.random()*(b-a);
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const hash=(x,y)=>{let h=Math.imul(x|0,374761393)^Math.imul(y|0,668265263);h=Math.imul(h^(h>>>13),1274126177);return((h^(h>>>16))>>>0)/4294967296;};
+const fmtTime=s=>{s=Math.max(0,s);const m=Math.floor(s/60),r=Math.floor(s%60);return m+':'+(r<10?'0':'')+r;};
+
+const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+let SC=1;
+function resize(){
+  const fit=Math.min(innerWidth/W,innerHeight/H)||1, dpr=Math.min(window.devicePixelRatio||1,2);
+  cv.style.width=Math.floor(W*fit)+'px'; cv.style.height=Math.floor(H*fit)+'px';
+  SC=clamp(fit*dpr,0.5,2); cv.width=Math.round(W*SC); cv.height=Math.round(H*SC);
+}
+addEventListener('resize',resize); resize();
+
+/* ---------- 2. INPUT, AUDIO, SAVE ---------- */
+const keys={}, pressed={};
+const GAME_KEYS=new Set(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space','Tab','Backspace','Slash','Enter','KeyW','KeyA','KeyS','KeyD','KeyQ','KeyE','KeyF','KeyG','KeyH','KeyR','KeyJ','KeyK','KeyL','KeyI','Escape']);
+addEventListener('keydown',e=>{
+  if(e.metaKey||e.ctrlKey) return;
+  if(!keys[e.code]) pressed[e.code]=true;
+  keys[e.code]=true; audioInit();
+  if(GAME_KEYS.has(e.code)) e.preventDefault();
+});
+addEventListener('keyup',e=>{keys[e.code]=false;});
+addEventListener('blur',()=>{for(const k in keys) keys[k]=false;});
+let clickPos=null;
+cv.addEventListener('mousedown',e=>{
+  const r=cv.getBoundingClientRect(); clickPos={x:(e.clientX-r.left)/r.width*W,y:(e.clientY-r.top)/r.height*H};
+  cv.focus(); audioInit();
+});
+
+let AC=null, muted=false;
+function audioInit(){ if(AC) return; try{ AC=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){ AC=null; } }
+function sfx(f,d=0.12,type='sine',vol=0.05,slide=0){
+  if(muted||!AC) return;
+  try{
+    const o=AC.createOscillator(), g=AC.createGain(), t=AC.currentTime;
+    o.type=type; o.frequency.setValueAtTime(f,t);
+    if(slide) o.frequency.exponentialRampToValueAtTime(Math.max(30,f+slide),t+d);
+    g.gain.setValueAtTime(vol,t); g.gain.exponentialRampToValueAtTime(0.0001,t+d);
+    o.connect(g); g.connect(AC.destination); o.start(t); o.stop(t+d+0.02);
+  }catch(e){}
+}
+
+const SAVE_KEY='chronoweave.v1';
+const SAVE={scholars:0,maxLooms:0,vespera:false,speed:false,best:0,bestSpeed:0,all:false};
+try{ const s=JSON.parse(localStorage.getItem(SAVE_KEY)); if(s) Object.assign(SAVE,s); }catch(e){}
+function save(){ try{ localStorage.setItem(SAVE_KEY,JSON.stringify(SAVE)); }catch(e){} }
+
+// Relic Threads: unlockables that alter ability synergies across runs
+const RELICS=[
+  {name:'Thread of Amber',  desc:"Stasis Slam lasts 6s; Lyra's arrows shatter frozen foes", need:'Free 3 Chronos Scholars',     ok:()=>SAVE.scholars>=3},
+  {name:'Thread of Indigo', desc:'Surging through an Echo Bloom detonates a Paradox Pulse', need:'Anchor 3 Prime Looms',        ok:()=>SAVE.maxLooms>=3},
+  {name:'Gilded Knot',      desc:'Soul-Thread 30% longer; rescue window 12s',              need:'Finish a Fractured Speedrun',  ok:()=>SAVE.speed},
+  {name:'Thread of Paradox',desc:'Paradox Pulse 50% wider and resets all cooldowns',       need:'Defeat Vespera',               ok:()=>SAVE.vespera},
+];
+const relicOpen=i=>SAVE.all||RELICS[i].ok();
+const hasRelic=i=>G.relic===i;
+
+/* ---------- 3. LEVELS ----------
+   Tile legend:  # solid in both eras     P past-only (Lyra)      F future-only (Kaelen)
+                 B reinforced barrier      R broken span (rewind)  E erased bridge (gears)
+                 A aging terrain           G synchronized gate     x erased by Chrono-Surge  */
+function mk(w,num,name){ const g=[]; for(let y=0;y<20;y++) g.push(new Array(w).fill('.'));
+  return {w,h:20,g,num,name,e:[],zones:[],hints:[],rt:new Float32Array(w*20),bridge:false,gateOpen:false,hasE:false}; }
+function fill(L,x0,x1,y0,y1,c){ for(let y=y0;y<=y1;y++) for(let x=x0;x<=x1;x++) L.g[y][x]=c; if(c==='E') L.hasE=true; }
+const ground=(L,x0,x1,top=15)=>fill(L,x0,x1,top,19,'#');
+const add=(L,type,tx,ty,o)=>L.e.push(Object.assign({type,tx,ty},o||{}));   // ty = ground row the thing stands on / tile row
+
+const LEVELS=[
+  // I — tutorial: void rescue, past-only bridge + pull, barrier, gears, guardian, loom
+  ()=>{ const L=mk(100,'I','The Brass Causeway');
+    ground(L,0,14); ground(L,18,30); fill(L,31,43,15,15,'P'); ground(L,44,58); fill(L,59,66,15,15,'E'); ground(L,67,99);
+    fill(L,22,24,12,12,'P'); fill(L,52,52,0,10,'#'); fill(L,52,52,11,14,'B');
+    L.spawn=[3,5,15];
+    add(L,'anchor',8,15); add(L,'anchor',46,15); add(L,'anchor',87,15);
+    add(L,'tick',26,13); add(L,'tick',71,12); add(L,'scholar',23,11);
+    add(L,'gear',55,12,{s:6}); add(L,'gear',57,12,{s:2});
+    add(L,'guard',77,12); add(L,'loom',93,15);
+    L.hints=[[0,11,m=>m==='solo'?'Move: A/D or ←/→ · Jump: W / ↑ / Space · TAB (or Q) swaps Archivist · E tells your partner to follow or hold.':'Kaelen: A/D move, W jump. Lyra: ←/→ move, ↑ jump. Left view is his ruined future, right view her pristine past.'],
+      [11,19,()=>'Fall into the void and your partner has 8 seconds to reel you back along the Soul-Thread — hold R (Kaelen) or I (Lyra).'],
+      [19,29,()=>'Hollow Ticks rewind whoever they touch. Hammer them (F) or shoot them (J). The marble ledge above exists only in Lyra\'s past — a Chronos Scholar is looping up there.'],
+      [29,44,()=>'This bridge only exists in the past. Cross as Lyra, then press K — Rewind Tether — to pull Kaelen across along the Soul-Thread.'],
+      [44,53,()=>'Reinforced barrier. Kaelen\'s Forward Surge (H) smashes straight through it.'],
+      [53,67,()=>'Temporal gears: Kaelen\'s hammer (F) turns them forward, Lyra\'s arrows (J) turn them back. The gold target notch only shows in the past view. Align both to restore the erased bridge.'],
+      [67,85,()=>'Rift Guardian! Destroy it to harvest an Aether Spool. Use a Kaelen ability (G/H) and a Lyra ability (K/L) within 2 seconds of each other to trigger a Paradox Pulse.'],
+      [85,100,()=>'Bring the Aether Spool and both Archivists to the Prime Loom to anchor it.']];
+    return L; },
+  // II — synchronized gate, heavy anvil, falling debris, rewindable span
+  ()=>{ const L=mk(96,'II','The Stained-Glass Reach');
+    ground(L,0,30); fill(L,20,20,0,14,'G'); fill(L,31,40,10,19,'#'); fill(L,41,52,10,10,'#'); fill(L,53,62,10,19,'#');
+    ground(L,63,75); fill(L,76,80,15,15,'R'); ground(L,81,95);
+    L.spawn=[3,5,15];
+    add(L,'anchor',6,15); add(L,'anchor',33,10); add(L,'anchor',57,10); add(L,'anchor',82,15);
+    add(L,'plate',10,15); add(L,'plate',17,15); add(L,'anvil',24,15); add(L,'tick',27,12);
+    add(L,'dropper',43,1,{period:2.6}); add(L,'dropper',46,1,{period:3.1,off:1}); add(L,'dropper',50,1,{period:2.8,off:2});
+    add(L,'scholar',47,7); add(L,'tick',60,7); add(L,'guard',69,12); add(L,'tick',73,12); add(L,'loom',89,15);
+    L.hints=[[0,20,m=>'Synchronized gate: both pressure plates must be held at the same moment. '+(m==='solo'?'Park one Archivist (E = hold), swap with TAB — or stand on one, walk to the other, and cast Echo Bloom (L): Lyra\'s echo appears where she stood 5 seconds ago.':'Stand on one each — or Lyra can stand on one, walk to the other and cast Echo Bloom (L).')],
+      [21,31,()=>'The ledge is too high. Forward Surge (H) into the brass anvil to launch it against the wall, then climb. Lyra\'s Rewind Tether (K) pulls it back along its path.'],
+      [31,53,()=>'Falling debris! Stasis Slam (G) freezes debris and enemies for 4 seconds — frozen debris can be stood on. A Scholar is looping above the bridge.'],
+      [53,76,()=>'Rift Guardian ahead. Its bolts rewind you. Stasis Slam freezes it; a Paradox Pulse hurts it badly.'],
+      [72,82,()=>'A broken span. Lyra\'s Rewind Tether (K) rewinds it to its intact state for 10 seconds.'],
+      [82,96,()=>'Anchor the Prime Loom: Spool + both Archivists.']];
+    return L; },
+  // III — aging terrain, shifting gravity, gears
+  ()=>{ const L=mk(100,'III','The Inverted Orrery');
+    ground(L,0,10); fill(L,11,22,15,15,'A'); ground(L,23,64); fill(L,34,55,0,3,'#'); fill(L,44,45,8,14,'#');
+    fill(L,65,72,15,15,'E'); ground(L,73,99);
+    L.zones.push({x:36,y:4,w:18,h:11,period:8,off:0});
+    L.spawn=[3,5,15];
+    add(L,'anchor',6,15); add(L,'anchor',25,15); add(L,'anchor',57,15); add(L,'anchor',90,15);
+    add(L,'tick',30,13); add(L,'scholar',44.5,7); add(L,'tick',62,12);
+    add(L,'gear',59,12,{s:5}); add(L,'gear',62,12,{s:3});
+    add(L,'guard',81,12); add(L,'tick',76,12); add(L,'loom',95,15);
+    L.hints=[[0,11,()=>'Rapidly aging terrain: these stones crumble to dust and regrow in a loop. Time your hops — or freeze them in place with Stasis Slam (G).'],
+      [23,36,()=>'Shifting gravity ahead. Inside the shimmering field gravity flips every 4 seconds — the arrows show which way you will fall.'],
+      [36,56,()=>'The wall cannot be jumped. Wait for gravity to invert, run across the ceiling, and drop on the far side. A Scholar is trapped on top of the wall.'],
+      [56,73,()=>'Two more temporal gears. Remember: the target notch is only visible in Lyra\'s past.'],
+      [73,100,()=>'Guardian, Spool, Loom. The Decay Timer does not wait.']];
+    return L; },
+  // IV — split-era paths, barrier + gate, rewindable spans
+  ()=>{ const L=mk(100,'IV','The Neon Ruin Spires');
+    ground(L,0,9); for(let i=0;i<4;i++){ fill(L,10+i*6,12+i*6,15,15,'P'); fill(L,13+i*6,15+i*6,15,15,'F'); }
+    ground(L,34,60); fill(L,43,43,0,10,'#'); fill(L,43,43,11,14,'B'); fill(L,50,50,0,14,'G'); fill(L,54,56,12,12,'P');
+    fill(L,61,66,15,15,'R'); ground(L,67,69); fill(L,70,75,15,15,'R'); ground(L,76,99);
+    L.spawn=[3,5,15];
+    add(L,'anchor',6,15); add(L,'anchor',36,15); add(L,'anchor',52,15); add(L,'anchor',78,15); add(L,'anchor',91,15);
+    add(L,'plate',39,15); add(L,'plate',47,15); add(L,'tick',41,12); add(L,'scholar',55,11); add(L,'tick',58,10);
+    add(L,'tick',68,11); add(L,'guard',84,12); add(L,'tick',81,12); add(L,'tick',88,11); add(L,'loom',95,15);
+    L.hints=[[0,34,()=>'Split eras: marble platforms exist only in Lyra\'s past, neon girders only in Kaelen\'s future. Each Archivist must hop their own path — call out what you see.'],
+      [34,51,()=>'One plate lies behind a reinforced barrier (Forward Surge, H). Both plates must be held together to open the gate.'],
+      [51,61,()=>'A Scholar loops on a ledge that only exists in the past.'],
+      [59,77,()=>'Two broken spans with an island between. Rewind Tether (K) restores each for 10 seconds.'],
+      [77,100,()=>'This Guardian keeps Hollow Ticks close. Echo Bloom (L) distracts them.']];
+    return L; },
+  // V — everything combined
+  ()=>{ const L=mk(96,'V','The Loom-Heart Approach');
+    ground(L,0,9); fill(L,10,20,15,15,'A'); ground(L,21,57); fill(L,30,47,0,3,'#'); fill(L,38,39,8,14,'#');
+    fill(L,52,52,0,10,'#'); fill(L,52,52,11,14,'B'); fill(L,58,66,15,15,'E'); ground(L,67,95);
+    L.zones.push({x:32,y:4,w:14,h:11,period:7,off:0});
+    L.spawn=[3,5,15];
+    add(L,'anchor',5,15); add(L,'anchor',23,15); add(L,'anchor',48,15); add(L,'anchor',69,15); add(L,'anchor',84,15);
+    add(L,'dropper',13,1,{period:2.4}); add(L,'dropper',17,1,{period:2.9,off:1.2}); add(L,'scholar',15,10.3);
+    add(L,'tick',26,13); add(L,'tick',29,11); add(L,'gear',54,12,{s:5}); add(L,'gear',56,12,{s:3});
+    add(L,'tick',72,12); add(L,'guard',76,12); add(L,'tick',80,11); add(L,'loom',90,15);
+    L.hints=[[0,21,()=>'Aging terrain under falling debris. Stasis Slam (G) stops both.'],
+      [21,48,()=>'Another gravity field — this one shifts faster.'],
+      [48,67,()=>'Barrier, then gears. The last Prime Loom lies beyond the erased bridge.'],
+      [67,96,()=>'Anchor the fifth Loom. Vespera, the Weaver of Echoes, waits beyond it.']];
+    return L; },
+  // VI — Vespera
+  ()=>{ const L=mk(44,'VI','The Great Unraveling'); L.arena=true;
+    fill(L,0,0,0,19,'#'); fill(L,43,43,0,19,'#'); ground(L,0,11); ground(L,15,28); ground(L,32,43);
+    fill(L,6,9,12,12,'#'); fill(L,19,24,12,12,'#'); fill(L,34,37,12,12,'#');
+    L.spawn=[3,5,15];
+    add(L,'anchor',4,15); add(L,'anchor',39,15); add(L,'boss',22,7.6);
+    add(L,'dropper',10,1,{period:3.2,phase:2}); add(L,'dropper',21.5,1,{period:2.7,phase:2,off:1}); add(L,'dropper',33,1,{period:3.0,phase:3,off:2});
+    L.hints=[[0,44,()=>'Vespera\'s shield is invulnerable. Cross a forward ability (Kaelen: G Stasis Slam / H Forward Surge) with a reverse one (Lyra: K Rewind Tether / L Echo Bloom) within 2 seconds, near her, to fire a Paradox Pulse and shatter it — then strike.']];
+    return L; },
+];
+const ROMAN=['I','II','III','IV','V'];
+
+/* ---------- 4. GAME STATE ---------- */
+const G={state:'title',mode:'solo',speedrun:false,relic:-1,li:0,t:0,active:0,follow:true,looms:0,
+  stats:null,runTime:0,banner:null,flash:0,shake:0,btns:[],unlocked:[]};
+let L=null;
+function mkPlayer(id){ return {id,name:id?'Lyra':'Kaelen',era:id?'past':'future',x:0,y:0,w:22,h:40,vx:0,vy:0,face:1,gd:1,onGround:false,
+  useSolids:true,hist:[],lastRec:0,cd:{atk:0,a1:0,a2:0},stun:0,inv:0,dash:0,dashHit:null,pulled:0,rew:null,dangling:false,dangleT:0,reelProg:0,
+  swing:0,anim:0,coy:0,camX:0,hitX:0}; }
+const cdv=s=>s*(G.speedrun?0.75:1);
+const tetherMax=()=>TETHER_TILES*TS*(hasRelic(2)?1.3:1);
+const rescueWindow=()=>hasRelic(2)?12:RESCUE_SECONDS;
+const stasisDur=()=>hasRelic(0)?6:4;
+
+function startRun(){
+  G.looms=0; G.runTime=0; G.stats={resets:0,rewinds:0,paradox:0,scholars:0}; G.unlocked=[];
+  loadLevel(0); G.state='story';
+}
+function loadLevel(i){
+  L=G.L=LEVELS[i](); G.li=i;
+  G.decay=G.speedrun?DECAY_SECONDS/2:DECAY_SECONDS; G.surge=null; G.spool=false; G.channel=0; G.strain=0; G.ageT=0; G.ageFreeze=0;
+  G.ticks=[];G.guards=[];G.gears=[];G.plates=[];G.anchors=[];G.scholars=[];G.anvils=[];G.debris=[];G.droppers=[];G.shots=[];G.arrows=[];
+  G.spools=[];G.parts=[];G.fields=[];G.rings=[];G.beams=[];G.floats=[];G.solids=[];G.tev=[];G.decoy=null;G.boss=null;G.loom=null;
+  G.lastParadox=-9;G.levelTime=0;G.clearT=0;G.winT=0;G.active=0;G.follow=true;
+  for(const e of L.e){
+    const x=(e.tx+0.5)*TS, gy=e.ty*TS;
+    switch(e.type){
+      case 'anchor': G.anchors.push({x,y:gy-20,tx:e.tx,active:false}); break;
+      case 'tick': G.ticks.push({x,y:gy,hx:x,hy:gy,w:26,h:26,hp:2,frozen:0,blink:0,ph:rnd(6)}); break;
+      case 'guard': G.guards.push({x,y:gy,hx:x,hy:gy,w:54,h:54,hp:10,max:10,frozen:0,fire:2,hurt:0}); break;
+      case 'gear': G.gears.push({x,y:gy+16,s:e.s,rot:e.s*Math.PI/4,pop:0}); break;
+      case 'plate': G.plates.push({x,y:gy,down:false}); break;
+      case 'scholar': G.scholars.push({x,y:gy+16,rescued:false,ph:rnd(6)}); break;
+      case 'anvil': G.anvils.push({x:x+16,y:gy-30,hx:x+16,hy:gy-30,w:60,h:60,vx:0,vy:0,gd:1,era:'both',hist:[],lastRec:0,rew:null,onGround:false}); break;
+      case 'dropper': G.droppers.push({x,y:gy+10,period:e.period,tm:e.off||0.5,phase:e.phase||0}); break;
+      case 'loom': G.loom={x,y:gy-56,anchored:false}; break;
+      case 'boss': G.boss={x,y:e.ty*TS,hx:x,w:120,h:200,hp:70,max:70,shield:true,down:0,atk:3,cycle:0,hurt:0,dead:false,dieT:0}; break;
+    }
+  }
+  G.p=[mkPlayer(0),mkPlayer(1)];
+  G.anchor=G.anchors[0]; G.anchor.active=true;
+  placeAtAnchor();
+  for(const p of G.p) p.camX=p.x-VIEW_W/2;
+  setBanner(L.arena?'VESPERA, THE WEAVER OF ECHOES':'SECTOR '+L.num+' — '+L.name.toUpperCase(), L.arena?'Shatter her shield with a Paradox Pulse':'Anchor the Prime Loom before the Decay Timer hits zero',3.5);
+}
+function placeAtAnchor(){
+  const a=G.anchor;
+  for(const p of G.p){ p.x=a.x+(p.id?16:-16); p.y=a.y; p.vx=p.vy=0; p.dangling=false; p.rew=null; p.pulled=0; p.dash=0; p.stun=0; p.inv=1.2; p.hist=[]; p.gd=1; p.reelProg=0; }
+  G.strain=0;
+}
+function setBanner(text,sub,t=2.6){ G.banner={text,sub:sub||'',t,max:t}; }
+function floatText(x,y,text,col){ G.floats.push({x,y,text,col,t:1.4}); }
+function burst(x,y,n,col,sp=160,life=0.6,g=300){ for(let i=0;i<n;i++){ const a=rnd(Math.PI*2),s=rnd(sp*0.3,sp); G.parts.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:rnd(life*0.5,life),max:life,col,size:rnd(1.5,3.5),g}); } }
+
+function resetTimeline(reason){
+  placeAtAnchor(); G.flash=1; G.stats.resets++; G.decoy=null; G.shots.length=0;
+  setBanner('TIMELINE RESET',reason+' — rewound to the last Anchor Point',3);
+  sfx(220,0.5,'sawtooth',0.06,-150);
+  const b=G.boss; if(b&&!b.dead){ b.shield=true; b.down=0; b.hp=Math.min(b.max,b.hp+b.max*0.15); }
+}
+
+/* ---------- 5. PHYSICS ---------- */
+function ageSolid(tx){ return (((G.ageT+(Math.floor(tx/3)%2)*2.5)%5)/5)<0.7; }
+function agePhase(tx){ return ((G.ageT+(Math.floor(tx/3)%2)*2.5)%5)/5; }
+function solidTile(era,tx,ty){
+  if(tx<0||tx>=L.w) return true;
+  if(ty<0||ty>=L.h) return false;
+  switch(L.g[ty][tx]){
+    case '#': case 'B': return true;
+    case 'P': return era==='past';
+    case 'F': return era==='future';
+    case 'R': return G.t<L.rt[ty*L.w+tx];
+    case 'E': return L.bridge;
+    case 'A': return ageSolid(tx);
+    case 'G': return !L.gateOpen;
+  }
+  return false;
+}
+function zoneInv(z){ return ((G.t+z.off)%z.period)>=z.period/2; }
+function zoneFlipIn(z){ const h=z.period/2; return h-((G.t+z.off)%h); }
+function gravAt(x,y){ for(const z of L.zones){ if(zoneInv(z)&&x>=z.x*TS&&x<(z.x+z.w)*TS&&y>=z.y*TS&&y<(z.y+z.h)*TS) return -1; } return 1; }
+
+function blockers(e,x,y){
+  const out=[], l=x-e.w/2, r=x+e.w/2, t=y-e.h/2, b=y+e.h/2;
+  const tx0=Math.floor(l/TS), tx1=Math.floor((r-0.001)/TS), ty0=Math.floor(t/TS), ty1=Math.floor((b-0.001)/TS);
+  for(let ty=ty0;ty<=ty1;ty++) for(let tx=tx0;tx<=tx1;tx++)
+    if(solidTile(e.era,tx,ty)) out.push({l:tx*TS,r:tx*TS+TS,t:ty*TS,b:ty*TS+TS});
+  if(e.useSolids) for(const s of G.solids) if(l<s.r&&r>s.l&&t<s.b&&b>s.t) out.push(s);
+  return out;
+}
+// axis-separated AABB movement against tiles (+ solid entities for players)
+function moveEntity(e,dt){
+  const steps=Math.max(1,Math.ceil(Math.max(Math.abs(e.vx),Math.abs(e.vy))*dt/10)), sdt=dt/steps, gd=e.gd||1;
+  e.hitX=0; e.hitRef=null; let ground=false;
+  for(let i=0;i<steps;i++){
+    if(blockers(e,e.x,e.y).length){ e.y-=gd*3; continue; }       // embedded (terrain regrew on us): eject against gravity
+    if(e.vx){
+      const nx=e.x+e.vx*sdt, bl=blockers(e,nx,e.y);
+      if(bl.length){
+        if(e.vx>0){ let m=Infinity; for(const b of bl) m=Math.min(m,b.l); e.x=m-e.w/2-0.01; }
+        else { let m=-Infinity; for(const b of bl) m=Math.max(m,b.r); e.x=m+e.w/2+0.01; }
+        e.hitX=Math.sign(e.vx); for(const b of bl) if(b.ref) e.hitRef=b.ref; e.vx=0;
+      } else e.x=nx;
+    }
+    if(e.vy){
+      const ny=e.y+e.vy*sdt, bl=blockers(e,e.x,ny);
+      if(bl.length){
+        if(e.vy>0){ let m=Infinity; for(const b of bl) m=Math.min(m,b.t); e.y=m-e.h/2-0.01; }
+        else { let m=-Infinity; for(const b of bl) m=Math.max(m,b.b); e.y=m+e.h/2+0.01; }
+        if(Math.sign(e.vy)===gd) ground=true; e.vy=0;
+      } else e.y=ny;
+    }
+  }
+  e.onGround=ground;
+}
+const overlap=(a,b,pad=0)=>Math.abs(a.x-b.x)<(a.w+b.w)/2+pad&&Math.abs(a.y-b.y)<(a.h+b.h)/2+pad;
+
+/* ---------- 6. PLAYERS & ABILITIES ---------- */
+const NOIN={l:false,r:false,jump:false,atk:false,a1:false,a2:false,reel:false};
+function readInputs(){
+  const k=keys,p=pressed;
+  const K={l:false,r:false,jump:false,atk:!!p.KeyF,a1:!!p.KeyG,a2:!!p.KeyH,reel:!!k.KeyR};
+  const Y={l:false,r:false,jump:false,atk:!!p.KeyJ,a1:!!p.KeyK,a2:!!p.KeyL,reel:!!k.KeyI};
+  if(G.mode==='duo'){
+    K.l=!!k.KeyA; K.r=!!k.KeyD; K.jump=!!p.KeyW;
+    Y.l=!!k.ArrowLeft; Y.r=!!k.ArrowRight; Y.jump=!!p.ArrowUp;
+  } else {
+    if(p.Tab||p.KeyQ){ const o=G.p[1-G.active]; if(!o.dangling){ G.active=1-G.active; sfx(660,0.08,'triangle'); } }
+    if(p.KeyE){ G.follow=!G.follow; floatText(G.p[1-G.active].x,G.p[1-G.active].y-34,G.follow?'FOLLOW':'HOLD',C.thread); }
+    const a=G.active?Y:K, f=G.active?K:Y;
+    a.l=!!(k.KeyA||k.ArrowLeft); a.r=!!(k.KeyD||k.ArrowRight); a.jump=!!(p.KeyW||p.ArrowUp||p.Space);
+    K.reel=Y.reel=!!(k.KeyR||k.KeyI);                 // solo: either reel key works for whoever is still standing
+    if(G.follow) aiFollow(G.p[1-G.active],G.p[G.active],f);
+  }
+  return [K,Y];
+}
+// simple partner AI for solo mode: walk toward the leader, hop walls and small gaps, never walk into the void
+function aiFollow(p,tg,inp){
+  if(p.dangling||tg.dangling||p.rew||p.pulled>0) return;
+  const dx=tg.x-p.x; if(Math.abs(dx)<58) return;
+  const dir=Math.sign(dx), gd=p.gd, s=(tx,ty)=>solidTile(p.era,tx,ty);
+  const fx=p.x+dir*(p.w/2+10), ftx=Math.floor(fx/TS), feet=Math.floor((p.y+gd*(p.h/2+2))/TS), body=Math.floor((p.y+gd*(p.h/2-6))/TS);
+  if(!p.onGround){ if(dir>0) inp.r=true; else inp.l=true; return; }
+  if(s(ftx,body)||p.hitX===dir){ inp.jump=true; if(dir>0) inp.r=true; else inp.l=true; return; }
+  let floor=false; for(let k=0;k<5;k++) if(s(ftx,feet+k*gd)){ floor=true; break; }
+  if(!floor){
+    let land=false;
+    for(let d=1;d<=4&&!land;d++) for(let dy=-3;dy<=2;dy++){ const ty=feet+dy*gd; if(s(ftx+dir*d,ty)&&!s(ftx+dir*d,ty-gd)){ land=true; break; } }
+    if(!land) return;                                   // wait at the edge
+    inp.jump=true;
+  }
+  if(dir>0) inp.r=true; else inp.l=true;
+}
+function rec(p){ if(G.t-p.lastRec>=0.05){ p.lastRec=G.t; p.hist.push({x:p.x,y:p.y,t:G.t}); while(p.hist.length&&p.hist[0].t<G.t-6.5) p.hist.shift(); } }
+
+function updPlayer(p,inp,reelByPartner,dt){
+  const o=G.p[1-p.id];
+  for(const k in p.cd) if(p.cd[k]>0) p.cd[k]-=dt;
+  if(p.inv>0) p.inv-=dt; if(p.swing>0) p.swing-=dt; p.anim+=dt;
+  p.camX=lerp(p.camX,p.x-VIEW_W/2+p.face*30,Math.min(1,dt*6));
+  if(p.dangling){                                           // hanging in the void on the Soul-Thread
+    p.dangleT-=dt;
+    if(reelByPartner&&!o.dangling){ p.reelProg+=dt/0.9; if(p.reelProg>=1) rescue(p); } else p.reelProg=Math.max(0,p.reelProg-dt);
+    if(p.dangling&&p.dangleT<=0) resetTimeline(p.name+' was lost to the void');
+    return;
+  }
+  if(p.rew){                                                // being rewound along recent path
+    p.rew.t+=dt; const f=Math.min(1,p.rew.t/p.rew.dur), s=p.rew.path[Math.floor(f*(p.rew.path.length-1))];
+    p.x=s.x; p.y=s.y; if(Math.random()<0.5) G.parts.push({x:p.x+rnd(-8,8),y:p.y+rnd(-16,16),vx:0,vy:0,life:0.3,max:0.3,col:C.violet,size:3,g:0});
+    if(f>=1){ p.rew=null; p.vx=p.vy=0; p.hist=[]; p.stun=0.25; }
+    return;
+  }
+  p.gd=gravAt(p.x,p.y);
+  if(p.pulled>0){                                           // Rewind Tether: reeled along the thread to Lyra
+    p.pulled-=dt; const dx=o.x-p.x,dy=o.y-p.y,d=Math.hypot(dx,dy);
+    if(d<34||p.pulled<=0||o.dangling){ if(d<34){ p.x=o.x; p.y=o.y; } p.pulled=0; p.vx=p.vy=0; }
+    else { const s=Math.min(d,680*dt); p.x+=dx/d*s; p.y+=dy/d*s; G.parts.push({x:p.x,y:p.y+rnd(-14,14),vx:0,vy:0,life:0.35,max:0.35,col:C.cyan,size:3,g:0}); }
+    rec(p); return;
+  }
+  if(p.stun>0){ p.stun-=dt; inp=NOIN; }
+  if(p.id===0){
+    if(inp.atk&&p.cd.atk<=0) hammer(p);
+    if(inp.a1&&p.cd.a1<=0) stasisSlam(p);
+    if(inp.a2&&p.cd.a2<=0&&p.dash<=0) forwardSurge(p);
+  } else {
+    if(inp.atk&&p.cd.atk<=0) shoot(p);
+    if(inp.a1&&p.cd.a1<=0) rewindTether(p);
+    if(inp.a2&&p.cd.a2<=0) echoBloom(p);
+  }
+  if(p.dash>0){                                             // Forward Surge
+    p.dash-=dt; p.vx=p.face*DASH; p.vy=0; moveEntity(p,dt); dashEffects(p);
+    if(p.hitX){ if(!smashBarrier(p)){ if(p.hitRef&&p.hitRef.anvil){ p.hitRef.anvil.vx=p.face*640; sfx(120,0.25,'square',0.07); burst(p.x+p.face*14,p.y,10,C.gold); } p.dash=0; } }
+    if(p.dash<=0){ p.dash=0; p.vx=p.face*RUN*0.6; temporal('fwd',p.x,p.y); }
+    if(Math.random()<0.8) G.parts.push({x:p.x-p.face*10,y:p.y+rnd(-16,16),vx:-p.face*60,vy:0,life:0.3,max:0.3,col:C.amber,size:3,g:0});
+    rec(p); voidCheck(p); return;
+  }
+  const want=((inp.r?1:0)-(inp.l?1:0))*RUN;
+  p.vx+=(want-p.vx)*Math.min(1,dt*(p.onGround?16:9)); if(want) p.face=Math.sign(want);
+  if(p.onGround) p.coy=0.1; else p.coy-=dt;
+  if(inp.jump&&p.coy>0){ p.vy=-p.gd*JUMP; p.coy=0; sfx(p.id?520:380,0.08,'triangle',0.03,120); }
+  p.vy=clamp(p.vy+p.gd*GRAV*dt,-950,950);
+  moveEntity(p,dt); rec(p); voidCheck(p);
+}
+function voidCheck(p){ if(p.y>L.h*TS+40||p.y<-160) startDangle(p); }
+function startDangle(p){
+  const o=G.p[1-p.id];
+  p.dangling=true; p.dangleT=rescueWindow(); p.reelProg=0; p.vx=p.vy=0; p.dash=0; p.pulled=0; p.gd=1; p.y=L.h*TS-26;
+  sfx(300,0.4,'sawtooth',0.05,-200);
+  if(o.dangling){ resetTimeline('Both Archivists fell into the void'); return; }
+  if(G.mode==='solo'&&G.active===p.id) G.active=o.id;
+}
+function rescue(p){
+  const o=G.p[1-p.id]; p.dangling=false; p.x=o.x; p.y=o.y; p.vx=p.vy=0; p.hist=[]; p.inv=1; p.reelProg=0;
+  burst(p.x,p.y,18,C.thread,200); floatText(p.x,p.y-34,'REELED BACK',C.thread); sfx(520,0.25,'triangle',0.06,400);
+}
+// Hollow Ticks / bolts: rewind the victim along their own recent path
+function hurt(p,secs){
+  if(p.inv>0||p.rew||p.dangling) return;
+  const path=[]; for(let i=p.hist.length-1;i>=0;i--){ if(p.hist[i].t<G.t-secs) break; path.push(p.hist[i]); }
+  p.inv=1.6; p.dash=0; p.pulled=0; G.stats.rewinds++;
+  floatText(p.x,p.y-34,'REWOUND '+secs+'s',C.violet); sfx(700,0.35,'sawtooth',0.05,-500);
+  if(path.length>2) p.rew={path,t:0,dur:0.55}; else p.stun=0.4;
+}
+
+/* Temporal ability bookkeeping: a forward (Kaelen) and a reverse (Lyra) effect crossing
+   within PARADOX_WINDOW seconds and PARADOX_RANGE pixels detonates a Paradox Pulse. */
+function temporal(kind,x,y){
+  G.tev.push({kind,x,y,t:G.t});
+  if(G.t-G.lastParadox<1) return;
+  for(let i=G.tev.length-1;i>=0;i--){ const e=G.tev[i]; if(G.t-e.t>PARADOX_WINDOW) break;
+    if(e.kind!==kind&&Math.hypot(e.x-x,e.y-y)<PARADOX_RANGE){ paradox((e.x+x)/2,(e.y+y)/2); return; } }
+}
+function paradox(x,y){
+  const R=PARADOX_RADIUS*(hasRelic(3)?1.5:1); G.lastParadox=G.t; G.stats.paradox++;
+  G.rings.push({x,y,r:0,max:R,t:0,dur:0.7}); G.shake=0.5; G.flash=Math.max(G.flash,0.35);
+  setBanner('PARADOX PULSE','Forward and reverse time collide',1.6);
+  sfx(90,0.7,'sawtooth',0.09,600); sfx(880,0.5,'square',0.04,-700);
+  burst(x,y,40,C.gold,380,0.9,0); burst(x,y,40,C.violet,300,0.9,0);
+  for(const k of G.ticks) if(!k.dead&&Math.hypot(k.x-x,k.y-y)<R) killTick(k);
+  for(const g of G.guards) if(!g.dead&&Math.hypot(g.x-x,g.y-y)<R) damageGuard(g,5);
+  for(const s of G.shots) if(Math.hypot(s.x-x,s.y-y)<R) s.life=0;
+  const b=G.boss;
+  if(b&&!b.dead&&Math.hypot(b.x-x,b.y-y)<R+80){
+    if(b.shield){ b.shield=false; b.down=7.5; floatText(b.x,b.y-130,'SHIELD SHATTERED',C.gold); burst(b.x,b.y,70,'#d9c2ff',420,1.1,200); sfx(1400,0.6,'square',0.06,-1200); }
+    damageBoss(4);
+  }
+  if(hasRelic(3)) for(const p of G.p){ p.cd.a1=0; p.cd.a2=0; }
+}
+
+// --- Kaelen ---
+function hammer(p){
+  p.cd.atk=0.42; p.swing=0.25; sfx(160,0.12,'square',0.05,-60);
+  const hb={x:p.x+p.face*30,y:p.y-10*p.gd,w:68,h:88};
+  for(const k of G.ticks) if(!k.dead&&k.blink<=0&&overlap(hb,k)) killTick(k);
+  for(const g of G.guards) if(!g.dead&&overlap(hb,g)) damageGuard(g,2);
+  for(const d of G.debris) if(!d.dead&&overlap(hb,d)){ d.dead=true; burst(d.x,d.y,8,'#9a8a7a'); }
+  for(const g of G.gears) if(Math.abs(g.x-hb.x)<56&&Math.abs(g.y-hb.y)<66) turnGear(g,1);
+  if(G.boss&&!G.boss.dead&&overlap(hb,G.boss)) damageBoss(3,true);
+}
+function stasisSlam(p){
+  p.cd.a1=cdv(8); p.swing=0.3; const dur=stasisDur();
+  G.fields.push({x:p.x,y:p.y,r:190,life:dur,max:dur});
+  G.shake=Math.max(G.shake,0.25); sfx(110,0.5,'sine',0.09,-60); sfx(1200,0.4,'sine',0.03,-900);
+  burst(p.x,p.y+16*p.gd,24,C.amber,260,0.5,0);
+  for(let ty=0;ty<L.h;ty++) for(let tx=Math.max(0,Math.floor(p.x/TS)-10);tx<Math.min(L.w,Math.floor(p.x/TS)+11);tx++) if(L.g[ty][tx]==='A') G.ageFreeze=G.t+dur;
+  temporal('fwd',p.x,p.y);
+}
+function forwardSurge(p){
+  p.cd.a2=cdv(3); p.dash=DASH_T; p.dashHit=new Set(); sfx(200,0.3,'sawtooth',0.06,500);
+  temporal('fwd',p.x,p.y);
+}
+function dashEffects(p){
+  const hb={x:p.x+p.face*8,y:p.y,w:40,h:44};
+  for(const k of G.ticks) if(!k.dead&&k.blink<=0&&overlap(hb,k)) killTick(k);
+  for(const g of G.guards) if(!g.dead&&!p.dashHit.has(g)&&overlap(hb,g)){ p.dashHit.add(g); damageGuard(g,3); }
+  for(const g of G.gears) if(!p.dashHit.has(g)&&Math.hypot(g.x-p.x,g.y-p.y)<44){ p.dashHit.add(g); turnGear(g,1); }
+  for(const d of G.debris) if(!d.dead&&overlap(hb,d)){ d.dead=true; burst(d.x,d.y,8,'#9a8a7a'); }
+  const b=G.boss; if(b&&!b.dead&&!p.dashHit.has(b)&&overlap(hb,b)){ p.dashHit.add(b); damageBoss(5,true); }
+  if(hasRelic(1)&&G.decoy&&Math.hypot(G.decoy.x-p.x,G.decoy.y-p.y)<36&&G.t-G.lastParadox>1){ paradox(G.decoy.x,G.decoy.y); G.decoy=null; }
+}
+function smashBarrier(p){
+  const tx=Math.floor((p.x+p.face*(p.w/2+6))/TS); let hit=false;
+  for(let ty=Math.floor((p.y-p.h/2)/TS);ty<=Math.floor((p.y+p.h/2-1)/TS);ty++) if(ty>=0&&ty<L.h&&tx>=0&&tx<L.w&&L.g[ty][tx]==='B') hit=true;
+  if(!hit) return false;
+  const stack=[[tx,Math.floor(p.y/TS)]];
+  for(let ty=0;ty<L.h;ty++) if(L.g[ty][tx]==='B') stack.push([tx,ty]);
+  while(stack.length){ const [x,y]=stack.pop(); if(x<0||y<0||x>=L.w||y>=L.h||L.g[y][x]!=='B') continue;
+    L.g[y][x]='.'; burst(x*TS+16,y*TS+16,10,C.bronze,300,0.7); burst(x*TS+16,y*TS+16,4,C.gold,300,0.7);
+    stack.push([x+1,y],[x-1,y],[x,y+1],[x,y-1]); }
+  G.shake=0.35; sfx(80,0.4,'square',0.09,-40); floatText(p.x,p.y-34,'BARRIER SMASHED',C.amber);
+  return true;
+}
+
+// --- Lyra ---
+function shoot(p){
+  p.cd.atk=0.34; p.swing=0.15; sfx(900,0.1,'triangle',0.035,-400);
+  let best=null,bd=1e9; const cand=[];
+  for(const k of G.ticks) if(!k.dead&&k.blink<=0) cand.push(k);
+  for(const g of G.guards) if(!g.dead) cand.push(g);
+  for(const g of G.gears) if(g.s!==0) cand.push(g);
+  if(G.boss&&!G.boss.dead) cand.push(G.boss);
+  for(const c of cand){ const dx=c.x-p.x,dy=c.y-p.y; if(dx*p.face>20&&Math.abs(dx)<520&&Math.abs(dy)<300){ const d=Math.hypot(dx,dy); if(d<bd){ bd=d; best=c; } } }
+  let vx=p.face*640,vy=0;                                   // astral threads guide the arrow toward what is ahead
+  if(best){ const dx=best.x-p.x,dy=best.y-(p.y-4),d=Math.hypot(dx,dy)||1; vx=dx/d*640; vy=dy/d*640; }
+  G.arrows.push({x:p.x+p.face*12,y:p.y-4,vx,vy,life:0.95,w:8,h:8});
+}
+function rewindTether(p){
+  const o=G.p[0]; p.cd.a1=cdv(4); p.swing=0.3; let tx=p.x,ty=p.y,did=false;
+  if(o.dangling){ tx=o.x; ty=L.h*TS; rescue(o); did=true; }
+  else {
+    let span=false;                                         // rewind broken structures to their intact past
+    for(let y=0;y<L.h;y++) for(let x=0;x<L.w;x++) if(L.g[y][x]==='R'&&Math.hypot(x*TS+16-p.x,y*TS+16-p.y)<300){ L.rt[y*L.w+x]=G.t+10; span=true; tx=x*TS+16; ty=y*TS+16; burst(tx,ty,3,C.cyan,80,0.5,0); }
+    let anv=null; for(const a of G.anvils) if(!a.rew&&a.hist.length>3&&dist(a,p)<300) anv=a;
+    if(span){ did=true; floatText(p.x,p.y-34,'SPAN REWOUND · 10s',C.cyan); }
+    else if(anv){ anv.rew={path:anv.hist.slice().reverse(),t:0,dur:0.8}; anv.hist=[]; tx=anv.x; ty=anv.y; did=true; }
+    else if(dist(o,p)>50&&!o.rew){ o.pulled=1.5; o.dash=0; o.vx=o.vy=0; tx=o.x; ty=o.y; did=true; }
+  }
+  G.beams.push({x1:p.x,y1:p.y,x2:tx,y2:ty,t:0.4}); sfx(500,0.3,'sine',0.06,-300);
+  temporal('rev',p.x,p.y); if(did) temporal('rev',tx,ty);
+}
+function echoBloom(p){
+  p.cd.a2=cdv(7); let s=p.hist[0]||{x:p.x,y:p.y};
+  for(const h of p.hist){ if(h.t<=G.t-5) s=h; else break; }
+  G.decoy={x:s.x,y:s.y,w:22,h:40,life:6,max:6,face:p.face};
+  G.beams.push({x1:p.x,y1:p.y,x2:s.x,y2:s.y,t:0.4}); burst(s.x,s.y,20,C.cyan,160,0.7,0);
+  floatText(s.x,s.y-34,'ECHO · 5s AGO',C.cyan); sfx(660,0.35,'sine',0.05,300);
+  temporal('rev',s.x,s.y); temporal('rev',p.x,p.y);
+}
+
+/* ---------- 7. WORLD ENTITIES ---------- */
+function turnGear(g,d){
+  g.s=((g.s+d)%8+8)%8; g.pop=0.3; sfx(d>0?300:420,0.1,'square',0.05); burst(g.x,g.y,5,d>0?C.amber:C.cyan,120,0.4);
+  if(g.s===0) floatText(g.x,g.y-44,'ALIGNED',C.gold);
+  if(L.hasE&&!L.bridge&&G.gears.every(q=>q.s===0)){ L.bridge=true; setBanner('TEMPORAL GEARS ALIGNED','The erased bridge is restored',2.6); sfx(520,0.6,'triangle',0.07,500);
+    for(let y=0;y<L.h;y++) for(let x=0;x<L.w;x++) if(L.g[y][x]==='E') burst(x*TS+16,y*TS+16,6,C.gold,120,0.8,0); }
+}
+function killTick(k){ k.dead=true; burst(k.x,k.y,14,C.violet,220,0.6); burst(k.x,k.y,6,'#fff',160,0.4); sfx(1100,0.15,'square',0.04,-800); }
+function damageGuard(g,a){
+  g.hp-=a; g.hurt=0.2; burst(g.x,g.y,6,C.violet,200,0.5); sfx(240,0.1,'square',0.05);
+  if(g.hp<=0){ g.dead=true; burst(g.x,g.y,40,C.violet,320,1); burst(g.x,g.y,20,C.gold,260,1); G.spools.push({x:g.x,y:g.y,w:22,h:22}); G.shake=0.4; sfx(140,0.6,'sawtooth',0.08,-80); floatText(g.x,g.y-50,'RIFT GUARDIAN DESTROYED',C.gold); }
+}
+function damageBoss(a,melee){
+  const b=G.boss; if(b.dead) return;
+  if(b.shield){ if(G.t-(b.lastClang||0)>0.5){ b.lastClang=G.t; floatText(b.x,b.y-120,'SHIELDED — PARADOX PULSE NEEDED',C.violet); sfx(1500,0.12,'square',0.03); burst(b.x,b.y+60,6,C.violet,200,0.4,0); } return; }
+  b.hp-=a; b.hurt=0.15; burst(b.x+rnd(-30,30),b.y+rnd(-40,80),8,'#d9c2ff',240,0.5); sfx(200,0.1,'square',0.05);
+  if(b.hp<=0){ b.hp=0; b.dead=true; b.dieT=0; G.shots.length=0; for(const k of G.ticks) if(!k.dead) killTick(k); G.shake=1.2; sfx(60,1.6,'sawtooth',0.1,400); setBanner('VESPERA UNRAVELS','The Weaver of Echoes is undone',4); }
+}
+function nearestTarget(e,range){
+  let best=null,bd=range;
+  for(const p of G.p){ if(p.dangling||p.rew) continue; const d=dist(e,p); if(d<bd){ bd=d; best=p; } }
+  if(G.decoy){ const d=dist(e,G.decoy)*0.5; if(d<bd){ bd=d; best=G.decoy; } }
+  return best;
+}
+function spawnShot(x,y,tg,speed,kind){ const dx=tg.x-x,dy=tg.y-y,d=Math.hypot(dx,dy)||1; G.shots.push({x,y,vx:dx/d*speed,vy:dy/d*speed,life:5,frozen:0,kind,w:14,h:14,rot:rnd(6)}); }
+
+function updWorld(dt){
+  // solid entities (anvils + frozen debris) that players can stand on
+  G.solids.length=0;
+  for(const a of G.anvils) if(!a.rew) G.solids.push({l:a.x-a.w/2,r:a.x+a.w/2,t:a.y-a.h/2,b:a.y+a.h/2,ref:{anvil:a}});
+  for(const d of G.debris) if(!d.dead&&d.frozen>0) G.solids.push({l:d.x-d.w/2,r:d.x+d.w/2,t:d.y-d.h/2,b:d.y+d.h/2,ref:{debris:d}});
+  // stasis fields keep freezing whatever is inside them
+  for(const f of G.fields){ f.life-=dt;
+    const inF=e=>Math.hypot(e.x-f.x,e.y-f.y)<f.r;
+    for(const k of G.ticks) if(!k.dead&&inF(k)) k.frozen=Math.max(k.frozen,f.life);
+    for(const g of G.guards) if(!g.dead&&inF(g)) g.frozen=Math.max(g.frozen,f.life);
+    for(const d of G.debris) if(!d.dead&&inF(d)) d.frozen=Math.max(d.frozen,f.life);
+    for(const s of G.shots) if(inF(s)) s.frozen=Math.max(s.frozen,f.life);
+  }
+  G.fields=G.fields.filter(f=>f.life>0);
+  const live=G.p.filter(p=>!p.dangling&&!p.rew);
+  // anchor points
+  for(const a of G.anchors) for(const p of live) if(Math.abs(p.x-a.x)<26&&Math.abs(p.y-a.y)<44&&G.anchor!==a){ G.anchor=a; a.active=true; floatText(a.x,a.y-50,'ANCHOR POINT SET',C.gold); burst(a.x,a.y,16,C.gold,160,0.7,0); sfx(660,0.25,'triangle',0.05,300); }
+  // pressure plates & synchronized gate
+  let allDown=G.plates.length>0;
+  for(const pl of G.plates){ const z={x:pl.x,y:pl.y-8,w:30,h:18}; let d=false;
+    for(const p of live) if(overlap(z,p)) d=true;
+    if(G.decoy&&overlap(z,G.decoy)) d=true;
+    for(const a of G.anvils) if(overlap(z,a)) d=true;
+    if(d&&!pl.down) sfx(260,0.08,'square',0.04); pl.down=d; if(!d) allDown=false; }
+  if(allDown&&!L.gateOpen){ L.gateOpen=true; setBanner('SYNCHRONIZED GATE OPEN','Both plates held in the same instant',2.4); sfx(440,0.5,'triangle',0.07,440);
+    for(let y=0;y<L.h;y++) for(let x=0;x<L.w;x++) if(L.g[y][x]==='G') burst(x*TS+16,y*TS+16,4,C.violet,140,0.7); }
+  // gears ease toward their step
+  for(const g of G.gears){ g.rot=lerp(g.rot,g.s*Math.PI/4,Math.min(1,dt*12)); if(Math.abs(g.rot-g.s*Math.PI/4)>Math.PI) g.rot=g.s*Math.PI/4; if(g.pop>0) g.pop-=dt; }
+  // Chronos Scholars in looping time pockets
+  for(const s of G.scholars) if(!s.rescued) for(const p of live) if(Math.hypot(p.x-s.x,p.y-s.y)<40){ s.rescued=true; G.stats.scholars++; SAVE.scholars++; save();
+    G.decay=Math.min(G.speedrun?DECAY_SECONDS/2:DECAY_SECONDS,G.decay+20); floatText(s.x,s.y-40,'SCHOLAR FREED  +0:20',C.gold); burst(s.x,s.y,30,C.cyan,220,0.9,0); burst(s.x,s.y,14,C.gold,180,0.9,0); sfx(780,0.4,'triangle',0.06,500); }
+  // Aether Spools drift to the nearest Archivist
+  for(const s of G.spools){ let n=null,bd=1e9; for(const p of live){ const d=dist(s,p); if(d<bd){ bd=d; n=p; } }
+    if(n){ const d=bd||1,sp=bd<260?260:60; s.x+=(n.x-s.x)/d*sp*dt; s.y+=(n.y-s.y)/d*sp*dt; if(bd<26){ s.got=true; G.spool=true; setBanner('AETHER SPOOL HARVESTED','Carry it to the Prime Loom',2.4); sfx(880,0.4,'triangle',0.06,440); burst(s.x,s.y,24,C.gold,200,0.8,0); } } }
+  G.spools=G.spools.filter(s=>!s.got);
+  // Prime Loom
+  const lm=G.loom;
+  if(lm&&!lm.anchored){
+    const near=G.p.every(p=>!p.dangling&&Math.hypot(p.x-lm.x,p.y-lm.y)<150);
+    if(near&&G.spool){ G.channel+=dt/2.5; if(Math.random()<0.5) G.parts.push({x:lm.x+rnd(-40,40),y:lm.y+60,vx:0,vy:-rnd(60,160),life:0.8,max:0.8,col:C.gold,size:2.5,g:0});
+      if(G.channel>=1){ lm.anchored=true; G.looms++; SAVE.maxLooms=Math.max(SAVE.maxLooms,G.looms); save(); G.clearT=2.2; G.flash=0.6; setBanner('PRIME LOOM ANCHORED',G.looms+' of 5 threads stitched',3); sfx(330,1.2,'triangle',0.08,660); burst(lm.x,lm.y,80,C.gold,420,1.4,0); } }
+    else G.channel=Math.max(0,G.channel-dt);
+  }
+  // heavy anvils
+  for(const a of G.anvils){
+    if(a.rew){ a.rew.t+=dt; const f=Math.min(1,a.rew.t/a.rew.dur), s=a.rew.path[Math.floor(f*(a.rew.path.length-1))]; a.x=s.x; a.y=s.y; a.vx=a.vy=0; if(f>=1) a.rew=null; continue; }
+    a.vy=Math.min(900,a.vy+GRAV*dt); if(a.onGround) a.vx-=Math.sign(a.vx)*Math.min(Math.abs(a.vx),520*dt);
+    moveEntity(a,dt);
+    if(Math.abs(a.vx)>5&&G.t-a.lastRec>0.05){ a.lastRec=G.t; a.hist.push({x:a.x,y:a.y}); if(a.hist.length>140) a.hist.shift(); }
+    if(a.y>L.h*TS+120){ a.x=a.hx; a.y=a.hy; a.vx=a.vy=0; a.hist=[]; }
+  }
+  // debris droppers & falling debris
+  const bphase=G.boss?(G.boss.hp>46?1:G.boss.hp>23?2:3):9;
+  for(const d of G.droppers){ if(d.phase>bphase||(G.boss&&G.boss.dead)) continue; d.tm-=dt;
+    if(d.tm<=0){ d.tm=d.period; if(G.p.some(p=>Math.abs(p.x-d.x)<760)) G.debris.push({x:d.x+rnd(-6,6),y:d.y,w:26,h:26,vy:0,frozen:0,rot:rnd(6)}); } }
+  for(const d of G.debris){ if(d.dead) continue;
+    if(d.frozen>0){ d.frozen-=dt; continue; }
+    d.vy=Math.min(250,d.vy+600*dt); d.y+=d.vy*dt; d.rot+=dt*2;
+    if(solidTile('both',Math.floor(d.x/TS),Math.floor((d.y+13)/TS))||d.y>L.h*TS+40){ d.dead=true; burst(d.x,d.y,8,'#9a8a7a',160,0.5); continue; }
+    for(const p of live) if(overlap(d,p)&&p.inv<=0){ p.vx=(p.x<d.x?-1:1)*300; p.vy=-320*p.gd; p.stun=0.45; p.inv=0.6; p.dash=0; d.dead=true; burst(d.x,d.y,10,'#9a8a7a',200,0.5); sfx(130,0.15,'square',0.06); floatText(p.x,p.y-34,'STRUCK',C.fire); break; }
+  }
+  G.debris=G.debris.filter(d=>!d.dead);
+  // Hollow Ticks
+  for(const k of G.ticks){ if(k.dead) continue;
+    if(k.blink>0){ k.blink-=dt; continue; } if(k.frozen>0){ k.frozen-=dt; continue; }
+    let tx=k.hx+Math.sin(G.t*0.8+k.ph)*70, ty=k.hy+Math.sin(G.t*1.7+k.ph)*14, sp=60;
+    const tg=nearestTarget(k,300);
+    if(tg&&Math.hypot(tg.x-k.hx,tg.y-k.hy)<430){ tx=tg.x; ty=tg.y; sp=G.speedrun?125:85; }
+    const d=Math.hypot(tx-k.x,ty-k.y); if(d>1){ const s=Math.min(d,sp*dt); k.x+=(tx-k.x)/d*s; k.y+=(ty-k.y)/d*s; }
+    if(G.decoy&&dist(k,G.decoy)<26){ burst(G.decoy.x,G.decoy.y,14,C.cyan,160,0.6,0); G.decoy=null; k.blink=2.5; k.x=k.hx; k.y=k.hy; continue; }
+    for(const p of live) if(p.inv<=0&&overlap(k,p,-2)){ hurt(p,5); k.blink=3; k.x=k.hx; k.y=k.hy; break; }
+  }
+  // Rift Guardians
+  for(const g of G.guards){ if(g.dead) continue; if(g.hurt>0) g.hurt-=dt;
+    if(g.frozen>0){ g.frozen-=dt; continue; }
+    const tg=nearestTarget(g,470); let tx=g.hx+Math.sin(G.t*0.6)*90, ty=g.hy-20+Math.sin(G.t*1.3)*12;
+    if(tg&&Math.abs(tg.x-g.hx)<9*TS){ tx=clamp(tg.x+(g.x<tg.x?-84:84),g.hx-8*TS,g.hx+8*TS); ty=tg.y-36;
+      g.fire-=dt; if(g.fire<=0){ g.fire=2.6; spawnShot(g.x,g.y,tg,230,'bolt'); sfx(340,0.2,'sawtooth',0.04,-150); } }
+    const d=Math.hypot(tx-g.x,ty-g.y); if(d>1){ const s=Math.min(d,72*dt); g.x+=(tx-g.x)/d*s; g.y+=(ty-g.y)/d*s; }
+    for(const p of live) if(p.inv<=0&&overlap(g,p,-8)) hurt(p,2.5);
+  }
+  updBoss(dt,live);
+  // enemy projectiles
+  for(const s of G.shots){ if(s.frozen>0){ s.frozen-=dt; continue; }
+    s.x+=s.vx*dt; s.y+=s.vy*dt; s.life-=dt; s.rot+=dt*8;
+    if(solidTile('both',Math.floor(s.x/TS),Math.floor(s.y/TS))&&s.kind==='bolt') s.life=0;
+    if(G.decoy&&dist(s,G.decoy)<22){ s.life=0; burst(s.x,s.y,10,C.cyan,140,0.5,0); G.decoy.life-=2; }
+    for(const p of live) if(p.inv<=0&&overlap(s,p)){ s.life=0; hurt(p,2.5); }
+  }
+  G.shots=G.shots.filter(s=>s.life>0);
+  // Lyra's arrows
+  for(const a of G.arrows){ a.x+=a.vx*dt; a.y+=a.vy*dt; a.life-=dt;
+    if(solidTile('past',Math.floor(a.x/TS),Math.floor(a.y/TS))){ a.life=0; burst(a.x,a.y,4,C.cyan,90,0.3); continue; }
+    for(const k of G.ticks) if(!k.dead&&k.blink<=0&&overlap(a,k,4)){ a.life=0; k.hp-=(hasRelic(0)&&k.frozen>0)?9:1; if(k.hp<=0) killTick(k); else burst(k.x,k.y,5,C.cyan,120,0.3); break; }
+    if(a.life<=0) continue;
+    for(const g of G.guards) if(!g.dead&&overlap(a,g)){ a.life=0; damageGuard(g,(hasRelic(0)&&g.frozen>0)?3:1); break; }
+    if(a.life<=0) continue;
+    for(const g of G.gears) if(Math.hypot(g.x-a.x,g.y-a.y)<26){ a.life=0; turnGear(g,-1); break; }
+    if(a.life<=0) continue;
+    for(const d of G.debris) if(!d.dead&&d.frozen<=0&&overlap(a,d)){ a.life=0; d.dead=true; burst(d.x,d.y,8,'#9a8a7a'); break; }
+    if(a.life>0&&G.boss&&!G.boss.dead&&overlap(a,G.boss,-14)){ a.life=0; damageBoss(1.5); }
+  }
+  G.arrows=G.arrows.filter(a=>a.life>0);
+  G.ticks=G.ticks.filter(k=>!k.dead); G.guards=G.guards.filter(g=>!g.dead);
+  if(G.decoy){ G.decoy.life-=dt; if(G.decoy.life<=0) G.decoy=null; }
+  for(const r of G.rings) r.t+=dt; G.rings=G.rings.filter(r=>r.t<r.dur);
+  for(const b of G.beams) b.t-=dt; G.beams=G.beams.filter(b=>b.t>0);
+  for(const f of G.floats){ f.t-=dt; f.y-=24*dt; } G.floats=G.floats.filter(f=>f.t>0);
+  for(const p of G.parts){ p.life-=dt; p.vy+=p.g*dt; p.x+=p.vx*dt; p.y+=p.vy*dt; } G.parts=G.parts.filter(p=>p.life>0);
+  if(G.parts.length>900) G.parts.splice(0,G.parts.length-900);
+  while(G.tev.length&&G.t-G.tev[0].t>4) G.tev.shift();
+}
+
+// Vespera, the Weaver of Echoes
+function updBoss(dt,live){
+  const b=G.boss; if(!b) return;
+  if(b.dead){ b.dieT+=dt; if(Math.random()<0.6) burst(b.x+rnd(-60,60),b.y+rnd(-90,90),6,Math.random()<0.5?'#d9c2ff':C.gold,260,0.8); b.y+=30*dt;
+    if(b.dieT>3&&!G.winT){ G.winT=0.01; victory(); } return; }
+  if(b.hurt>0) b.hurt-=dt;
+  const phase=b.hp>46?1:b.hp>23?2:3;
+  if(!b.shield){ b.down-=dt; b.y=lerp(b.y,330,Math.min(1,dt*3)); if(b.down<=0){ b.shield=true; floatText(b.x,b.y-130,'SHIELD REWOVEN',C.violet); sfx(300,0.4,'sine',0.05,600); } return; }
+  b.x=lerp(b.x,b.hx+Math.sin(G.t*0.45)*5*TS,Math.min(1,dt*1.5)); b.y=lerp(b.y,245+Math.sin(G.t*1.1)*8,Math.min(1,dt*2));
+  b.atk-=dt;
+  if(b.atk<=0&&live.length){
+    b.atk=[3.4,2.7,2.1][phase-1]; const kind=b.cycle++%3;
+    if(kind===1&&G.ticks.length<1+phase){                    // summon Hollow Ticks
+      for(let i=0;i<2;i++){ const x=b.x+(i?150:-150),y=b.y+40; G.ticks.push({x,y,hx:x,hy:y,w:26,h:26,hp:2,frozen:0,blink:0.6,ph:rnd(6)}); burst(x,y,12,C.violet,160,0.6,0); }
+      sfx(180,0.4,'sawtooth',0.05,300);
+    } else if(kind===2){                                     // rain of chronal debris
+      for(const p of live) for(let i=0;i<phase;i++) G.debris.push({x:clamp(p.x+rnd(-70,70),50,L.w*TS-50),y:40-i*60,w:26,h:26,vy:0,frozen:0,rot:rnd(6)});
+      sfx(140,0.3,'square',0.05);
+    } else {                                                 // volley of broken clock hands
+      for(const p of live){ const tg=(G.decoy&&Math.random()<0.6)?G.decoy:p; spawnShot(b.x,b.y-20,tg,250,'hand'); if(phase>=3) spawnShot(b.x,b.y-20,{x:tg.x+90,y:tg.y-40},250,'hand'); }
+      sfx(600,0.25,'sawtooth',0.05,-300);
+    }
+  }
+}
+
+function updTether(dt){
+  const [a,b]=G.p; if(a.dangling||b.dangling){ G.strain=0; return; }
+  if(dist(a,b)>tetherMax()){ G.strain+=dt; if(G.strain>=rescueWindow()) resetTimeline('The Soul-Thread snapped'); }
+  else G.strain=Math.max(0,G.strain-dt*4);
+}
+
+// Chrono-Surge: the Decay Timer hit zero — a wave of static erases every unanchored platform
+function anchoredCol(c){ for(const a of G.anchors) if(a.active&&Math.abs(c-a.tx)<=5) return true; if(G.loom&&G.loom.anchored&&Math.abs(c*TS-G.loom.x)<7*TS) return true; return false; }
+function startSurge(){ G.surge={x:-120,col:-1,done:false}; G.shake=1; setBanner('CHRONO-SURGE','The Decay Timer hit zero — unanchored platforms are being erased',4.5); sfx(70,2,'sawtooth',0.1,500); }
+function updSurge(dt){
+  const s=G.surge; if(!s||s.done) return;
+  s.x+=1000*dt; const c=Math.floor(s.x/TS);
+  while(s.col<c&&s.col<L.w-1){ s.col++; if(!anchoredCol(s.col)) for(let y=0;y<L.h;y++) if(L.g[y][s.col]!=='.') L.g[y][s.col]='x'; }
+  if(s.x>L.w*TS+300) s.done=true;
+}
+
+function victory(){
+  G.state='victory'; const before=RELICS.map((r,i)=>relicOpen(i));
+  SAVE.vespera=true; if(G.speedrun) SAVE.speed=true;
+  if(G.speedrun){ if(!SAVE.bestSpeed||G.runTime<SAVE.bestSpeed) SAVE.bestSpeed=G.runTime; } else if(!SAVE.best||G.runTime<SAVE.best) SAVE.best=G.runTime;
+  save(); G.unlocked=RELICS.filter((r,i)=>!before[i]&&relicOpen(i)).map(r=>r.name);
+}
+function nextLevel(){ if(G.li+1<LEVELS.length){ loadLevel(G.li+1); G.state='play'; } }
+
+function stepPlay(dt){
+  G.t+=dt; G.runTime+=dt; G.levelTime+=dt;
+  if(pressed.Escape||pressed.KeyP){ G.state='pause'; return; }
+  if(pressed.KeyM) muted=!muted;
+  if(pressed.Backspace){ loadLevel(G.li); return; }
+  if(pressed.Digit9){ G.decay=Math.min(G.decay,10); floatText(G.p[G.active].x,G.p[G.active].y-50,'TEST: timer → 0:10',C.fire); }
+  if(pressed.Digit0){ if(L.arena){ G.boss.shield=false; G.boss.down=5; damageBoss(999); } else { G.spool=true; G.loom.anchored=true; G.looms++; G.clearT=0.01; } }
+  if(G.clearT>0){ G.clearT-=dt; if(G.clearT<=0){ G.state='clear'; G.unlockedNow=[]; } }
+  if(!G.surge&&!(G.loom&&G.loom.anchored)&&!(G.boss&&G.boss.dead)){ G.decay-=dt; if(G.decay<=0){ G.decay=0; startSurge(); } }
+  if(G.t>=G.ageFreeze) G.ageT+=dt;
+  const inp=readInputs();
+  updPlayer(G.p[0],inp[0],inp[1].reel,dt);
+  updPlayer(G.p[1],inp[1],inp[0].reel,dt);
+  updTether(dt); updWorld(dt); updSurge(dt);
+  if(G.banner){ G.banner.t-=dt; if(G.banner.t<=0) G.banner=null; }
+  if(G.flash>0) G.flash-=dt*1.6; if(G.shake>0) G.shake-=dt;
+}
+
+/* ---------- 8. RENDERING ---------- */
+function rr(c,x,y,w,h,r){ c.beginPath(); c.moveTo(x+r,y); c.lineTo(x+w-r,y); c.quadraticCurveTo(x+w,y,x+w,y+r); c.lineTo(x+w,y+h-r); c.quadraticCurveTo(x+w,y+h,x+w-r,y+h); c.lineTo(x+r,y+h); c.quadraticCurveTo(x,y+h,x,y+h-r); c.lineTo(x,y+r); c.quadraticCurveTo(x,y,x+r,y); c.closePath(); }
+function gearPath(c,x,y,r,teeth,rot){
+  c.beginPath(); const st=Math.PI*2/teeth, r2=r*0.82;
+  for(let i=0;i<teeth;i++){ const a=rot+i*st;
+    c.lineTo(x+Math.cos(a)*r2,y+Math.sin(a)*r2); c.lineTo(x+Math.cos(a+st*0.12)*r,y+Math.sin(a+st*0.12)*r);
+    c.lineTo(x+Math.cos(a+st*0.42)*r,y+Math.sin(a+st*0.42)*r); c.lineTo(x+Math.cos(a+st*0.54)*r2,y+Math.sin(a+st*0.54)*r2); }
+  c.closePath();
+}
+function staticNoise(c,x,y,w,h,n,alpha){ c.fillStyle='rgba(255,255,255,'+alpha+')'; for(let i=0;i<n;i++) c.fillRect(x+Math.random()*w,y+Math.random()*h,2+Math.random()*7,1.5); }
+function wrapText(c,text,x,y,maxW,lh){ const words=text.split(' '); let line='',yy=y; for(const w of words){ const t=line?line+' '+w:w; if(c.measureText(t).width>maxW&&line){ c.fillText(line,x,yy); line=w; yy+=lh; } else line=t; } if(line) c.fillText(line,x,yy); return yy+lh; }
+
+// Meridian Citadel backdrop — ruined neon future (left) vs pristine marble past (right)
+function drawBg(c,era,camX,x0,y0,w,h,t){
+  const fut=era==='future', g=c.createLinearGradient(0,y0,0,y0+h);
+  if(fut){ g.addColorStop(0,'#120806'); g.addColorStop(0.55,'#4a1c0b'); g.addColorStop(1,'#a04e18'); }
+  else { g.addColorStop(0,'#05061c'); g.addColorStop(0.55,'#17185a'); g.addColorStop(1,'#2a3d96'); }
+  c.fillStyle=g; c.fillRect(x0,y0,w,h);
+  // radiant rift in the sky
+  const rx=x0+w*0.62-camX*0.05%w; c.save(); c.globalAlpha=0.5+0.15*Math.sin(t*1.3);
+  const rg=c.createRadialGradient(rx,y0+150,4,rx,y0+150,230); rg.addColorStop(0,'rgba(255,224,138,.85)'); rg.addColorStop(0.3,fut?'rgba(255,122,47,.25)':'rgba(164,91,255,.28)'); rg.addColorStop(1,'rgba(0,0,0,0)');
+  c.fillStyle=rg; c.fillRect(x0,y0,w,h); c.strokeStyle='rgba(255,240,200,.9)'; c.lineWidth=2; c.beginPath(); c.moveTo(rx-8,y0+40);
+  for(let i=1;i<=8;i++) c.lineTo(rx+(hash(i,7)-0.5)*46,y0+40+i*28); c.stroke(); c.restore();
+  // colossal spinning gears
+  c.lineWidth=3;
+  for(let i=0;i<4;i++){ const gx=x0+((i*520+140-camX*0.14)%(w+600)+w+600)%(w+600)-300, gy=y0+140+hash(i,3)*260, r=90+hash(i,5)*90;
+    gearPath(c,gx,gy,r,14,t*(i%2?0.08:-0.06)+i); c.fillStyle=fut?'rgba(92,48,18,.55)':'rgba(70,78,170,.4)'; c.fill(); c.strokeStyle=fut?'rgba(200,116,42,.5)':'rgba(255,215,106,.35)'; c.stroke();
+    c.beginPath(); c.arc(gx,gy,r*0.45,0,7); c.stroke(); }
+  // floating obsidian bridges
+  for(let i=0;i<5;i++){ const bx=x0+((i*310-camX*0.22)%(w+400)+w+400)%(w+400)-200, by=y0+90+hash(i,11)*300+Math.sin(t*0.3+i)*6;
+    c.fillStyle='rgba(8,6,14,.75)'; c.beginPath(); c.moveTo(bx,by); c.lineTo(bx+150,by-6); c.lineTo(bx+168,by+6); c.lineTo(bx+84,by+22); c.lineTo(bx+10,by+12); c.closePath(); c.fill();
+    c.fillStyle=fut?'rgba(255,122,47,.5)':'rgba(79,227,255,.5)'; c.fillRect(bx+10,by,140,1.5); }
+  // skyline: broken neon spires / intact stained-glass towers
+  for(let i=-1;i<Math.ceil(w/120)+2;i++){ const idx=Math.floor(camX*0.35/120)+i, bx=x0+idx*120-camX*0.35, hh=160+hash(idx,1)*260, bw=54+hash(idx,2)*34, by=y0+h-hh;
+    if(fut){ c.fillStyle='#1c0e08'; c.beginPath(); c.moveTo(bx,y0+h); c.lineTo(bx,by+30); c.lineTo(bx+bw*0.25,by+hash(idx,4)*40); c.lineTo(bx+bw*0.45,by+46); c.lineTo(bx+bw*0.7,by+10+hash(idx,6)*30); c.lineTo(bx+bw,by+60); c.lineTo(bx+bw,y0+h); c.closePath(); c.fill();
+      const neon=hash(idx,8)<0.5?'#ff5a3c':'#ff2fa0'; c.fillStyle=neon; c.globalAlpha=0.55+0.3*Math.sin(t*3+idx); c.fillRect(bx+bw*0.2,by+70,3,hh*0.5); c.fillRect(bx+bw*0.2,by+70+hash(idx,9)*60,bw*0.5,3); c.globalAlpha=1;
+      if(hash(idx,10)<0.4){ c.fillStyle='#22110a'; c.fillRect(bx+bw+14,by-80,10,hh+80); c.fillStyle=C.amber; c.globalAlpha=0.7; c.fillRect(bx+bw+17,by-80,3,hh*0.7); c.globalAlpha=1; } }
+    else { c.fillStyle='#141a5c'; c.fillRect(bx,by,bw,hh); c.beginPath(); c.moveTo(bx-4,by); c.lineTo(bx+bw/2,by-60); c.lineTo(bx+bw+4,by); c.closePath(); c.fill();
+      const cols=['#4fe3ff','#a45bff','#ffd76a','#ff6fae'];
+      for(let k=0;k<5;k++){ c.fillStyle=cols[Math.floor(hash(idx,20+k)*4)]; c.globalAlpha=0.6; const wx=bx+bw/2-7, wy=by+20+k*42; if(wy<y0+h-20){ c.beginPath(); c.moveTo(wx,wy+26); c.lineTo(wx,wy+8); c.quadraticCurveTo(wx+7,wy-6,wx+14,wy+8); c.lineTo(wx+14,wy+26); c.closePath(); c.fill(); } }
+      c.globalAlpha=1; } }
+  // drifting pocket watches and hourglass shards
+  for(let i=0;i<9;i++){ const px=x0+((i*173+hash(i,31)*90-camX*0.55+t*(8+i))%(w+120)+w+120)%(w+120)-60, py=y0+60+hash(i,33)*(h-200)+Math.sin(t*0.7+i*2)*14;
+    c.save(); c.translate(px,py); c.rotate(t*0.3+i); c.globalAlpha=0.55;
+    if(i%2){ c.strokeStyle=C.gold; c.lineWidth=1.6; c.beginPath(); c.arc(0,0,8,0,7); c.stroke(); c.beginPath(); c.moveTo(0,0); c.lineTo(0,-6); c.moveTo(0,0); c.lineTo(4,2); c.stroke(); c.fillStyle=C.gold; c.fillRect(-1.5,-12,3,4); }
+    else { c.fillStyle=fut?'rgba(255,179,71,.7)':'rgba(190,220,255,.7)'; c.beginPath(); c.moveTo(-7,-9); c.lineTo(7,-9); c.lineTo(1,0); c.lineTo(5,9); c.lineTo(-6,6); c.lineTo(-1,0); c.closePath(); c.fill(); }
+    c.restore(); }
+}
+
+function drawTile(c,ch,tx,ty,era){
+  const x=tx*TS,y=ty*TS,h=hash(tx,ty),fut=era==='future',up=ty>0?L.g[ty-1][tx]:'.',topOpen=up!=='#'&&up!==ch;
+  switch(ch){
+    case '#':
+      if(fut){ c.fillStyle=h<0.5?'#3b2616':'#33200f'; c.fillRect(x,y,TS,TS);
+        if(topOpen){ c.fillStyle='#b5662a'; c.fillRect(x,y,TS,5); c.fillStyle='#e89a3c'; c.fillRect(x,y,TS,2); }
+        if(h>0.68){ c.strokeStyle='rgba(0,0,0,.5)'; c.lineWidth=1.5; c.beginPath(); c.moveTo(x+6+h*10,y+6); c.lineTo(x+14,y+16); c.lineTo(x+8+h*14,y+28); c.stroke(); }
+        if(h<0.1){ c.fillStyle='rgba(255,90,60,.55)'; c.fillRect(x+4,y+15,TS-8,2); } }
+      else { c.fillStyle=h<0.5?'#5d68a6':'#566099'; c.fillRect(x,y,TS,TS); c.strokeStyle='rgba(20,24,70,.35)'; c.lineWidth=1; c.strokeRect(x+0.5,y+0.5,TS-1,TS-1);
+        if(topOpen){ c.fillStyle='#e3ebff'; c.fillRect(x,y,TS,5); c.fillStyle=C.cyan; c.fillRect(x,y+5,TS,1.5); }
+        if(h>0.85){ c.fillStyle='rgba(255,215,106,.5)'; c.fillRect(x+13,y+13,6,6); } }
+      break;
+    case 'P':
+      if(!fut){ c.fillStyle='#8791c9'; c.fillRect(x,y,TS,TS*0.6); c.fillStyle='#eef3ff'; c.fillRect(x,y,TS,5); c.fillStyle=C.cyan; c.globalAlpha=0.7+0.3*Math.sin(G.t*3+tx); c.fillRect(x,y+5,TS,2); c.globalAlpha=1; c.fillStyle='rgba(79,227,255,.18)'; c.fillRect(x,y+TS*0.6,TS,6); }
+      else { c.fillStyle='rgba(120,80,50,.5)'; if(h<0.5){ c.fillRect(x+h*40,y+3,5,3); c.fillRect(x+10+h*20,y+10,3,2); } }
+      break;
+    case 'F':
+      if(fut){ c.fillStyle='#1d1310'; c.fillRect(x,y,TS,TS*0.55); c.strokeStyle='#5a3a24'; c.lineWidth=2; c.beginPath(); c.moveTo(x,y+TS*0.55); c.lineTo(x+16,y+4); c.lineTo(x+TS,y+TS*0.55); c.stroke();
+        c.fillStyle=tx%2?'#ff5a3c':'#ff2fa0'; c.globalAlpha=0.75+0.25*Math.sin(G.t*5+tx); c.fillRect(x,y,TS,3); c.globalAlpha=1; }
+      break;
+    case 'B':
+      c.fillStyle=fut?'#7a4a1c':'#b0803a'; c.fillRect(x,y,TS,TS); c.strokeStyle=fut?'#d08a3a':'#ffd76a'; c.lineWidth=2; c.strokeRect(x+2,y+2,TS-4,TS-4);
+      c.beginPath(); c.moveTo(x+3,y+3); c.lineTo(x+TS-3,y+TS-3); c.moveTo(x+TS-3,y+3); c.lineTo(x+3,y+TS-3); c.stroke();
+      c.fillStyle='#2a1808'; for(const [a,b] of [[6,6],[26,6],[6,26],[26,26]]){ c.beginPath(); c.arc(x+a,y+b,2,0,7); c.fill(); }
+      break;
+    case 'R': {
+      const left=L.rt[ty*L.w+tx]-G.t;
+      if(left>0){ c.globalAlpha=left<2?0.45+0.4*Math.sin(G.t*18):0.95; c.fillStyle='#7fa8d8'; c.fillRect(x,y,TS,TS*0.6); c.fillStyle='#eaffff'; c.fillRect(x,y,TS,4); c.fillStyle=C.cyan; c.fillRect(x,y+4,TS,2); c.globalAlpha=1; }
+      else { c.strokeStyle=fut?'rgba(200,116,42,.55)':'rgba(140,180,255,.55)'; c.lineWidth=1.5; c.setLineDash([4,4]); c.strokeRect(x+1,y+1,TS-2,TS*0.6-2); c.setLineDash([]);
+        c.fillStyle=fut?'#3b2616':'#566099'; c.fillRect(x+h*18,y+12+h*8,8,6); c.fillRect(x+16+h*8,y+22-h*8,6,5); } }
+      break;
+    case 'E':
+      if(L.bridge){ c.fillStyle=fut?'#5a3a16':'#7a84c0'; c.fillRect(x,y,TS,TS*0.6); c.fillStyle=C.gold; c.fillRect(x,y,TS,4); c.fillStyle='rgba(255,224,138,.25)'; c.fillRect(x,y+4,TS,TS*0.6-4); }
+      else { c.fillStyle='rgba(255,255,255,.07)'; c.fillRect(x,y,TS,TS*0.6); staticNoise(c,x,y,TS,TS*0.6,5,0.45); }
+      break;
+    case 'x': staticNoise(c,x,y,TS,TS,2,0.22); break;
+    case 'A': { const ph=agePhase(tx);
+      if(ph<0.7){ const old=ph>0.52; c.globalAlpha=old?0.5+0.4*Math.sin(G.t*22):1; c.fillStyle=fut?(old?'#6a5a4a':'#4a3420'):(old?'#8a8aa0':'#6a78b6'); c.fillRect(x,y,TS,TS*0.7); c.fillStyle=fut?'#c98a3a':'#dfe8ff'; c.fillRect(x,y,TS,4);
+        if(ph>0.25){ c.strokeStyle='rgba(0,0,0,.55)'; c.lineWidth=1.5; c.beginPath(); c.moveTo(x+8,y+3); c.lineTo(x+14,y+12); c.lineTo(x+10,y+20); c.moveTo(x+22,y+4); c.lineTo(x+19,y+15); c.stroke(); } c.globalAlpha=1; }
+      else { const gphase=(ph-0.7)/0.3; c.fillStyle=fut?'rgba(201,138,58,.5)':'rgba(140,230,180,.6)'; if(gphase>0.6){ const s=(gphase-0.6)/0.4*TS; c.fillRect(x+(TS-s)/2,y+TS*0.7-s*0.7*0.5,s,2); } else staticNoise(c,x,y+6,TS,10,1,0.25); }
+      if(G.t<G.ageFreeze){ c.strokeStyle='rgba(255,179,71,.8)'; c.lineWidth=1; c.strokeRect(x+1.5,y+1.5,TS-3,TS*0.7-3); } }
+      break;
+    case 'G':
+      if(!L.gateOpen){ c.fillStyle='rgba(30,14,60,.85)'; c.fillRect(x+6,y,TS-12,TS); c.strokeStyle=C.violet; c.lineWidth=2; c.beginPath(); c.moveTo(x+11,y); c.lineTo(x+11,y+TS); c.moveTo(x+21,y); c.lineTo(x+21,y+TS); c.stroke();
+        c.fillStyle=C.gold; c.globalAlpha=0.5+0.4*Math.sin(G.t*4+ty); c.fillRect(x+14,y+12,4,8); c.globalAlpha=1; }
+      break;
+  }
+}
+
+function drawKaelen(c,p,ghost){
+  c.save(); c.translate(p.x,p.y); c.scale(p.face,p.gd);
+  const walk=(Math.abs(p.vx)>30&&p.onGround)?Math.sin(p.anim*14)*4:0;
+  if(!ghost){ c.shadowColor=C.amber; c.shadowBlur=p.dash>0?22:8; }
+  c.fillStyle='#5a3414'; c.fillRect(-8,8,7,12-walk*0.5); c.fillRect(1,8,7,12+walk*0.5);
+  c.fillStyle='#3a2210'; c.fillRect(-9,17,9,3); c.fillRect(0,17,9,3);
+  const tg=c.createLinearGradient(-11,-10,11,10); tg.addColorStop(0,'#e8a646'); tg.addColorStop(1,'#9a5a1c'); c.fillStyle=tg; rr(c,-11,-11,22,21,4); c.fill();
+  c.shadowBlur=0; c.strokeStyle='#5a3414'; c.lineWidth=1; c.beginPath(); c.moveTo(-11,0); c.lineTo(11,0); c.stroke();
+  c.fillStyle=C.gold; c.beginPath(); c.arc(0,-3,3.5,0,7); c.fill(); c.fillStyle='#7a4a1c'; c.beginPath(); c.arc(0,-3,1.5,0,7); c.fill();
+  c.fillStyle='#d9983c'; c.beginPath(); c.arc(-11,-9,6.5,0,7); c.fill(); c.beginPath(); c.arc(11,-9,6.5,0,7); c.fill();
+  c.fillStyle='#b87324'; rr(c,-7,-25,14,15,4); c.fill(); c.fillStyle='#ffe9a8'; c.fillRect(0,-19,7,3); c.fillStyle='#8a4f18'; c.fillRect(-2,-27,4,4);
+  // Pendulum Hammer
+  c.save(); c.translate(7,-2); let ang=-0.55; if(p.swing>0){ const f=1-p.swing/0.25; ang=lerp(-2.3,1.2,clamp(f,0,1)); } c.rotate(ang);
+  c.fillStyle='#6b4a2a'; c.fillRect(-1.5,-36,3,36); c.fillStyle=C.gold; c.beginPath(); c.arc(0,-38,9.5,0,7); c.fill();
+  c.fillStyle='#8a5a1c'; c.beginPath(); c.arc(0,-38,5.5,0,7); c.fill(); c.fillStyle='#ffe9a8'; c.beginPath(); c.arc(0,-38,2,0,7); c.fill();
+  c.strokeStyle='#c8742a'; c.lineWidth=2; c.beginPath(); c.arc(0,-38,12,0.4,2.7); c.stroke(); c.restore();
+  c.restore();
+}
+function drawLyra(c,p,ghost){
+  c.save(); c.translate(p.x,p.y); c.scale(p.face,p.gd);
+  const wv=Math.sin(p.anim*6)*2.5+(Math.abs(p.vx)>30?-4:0);
+  if(!ghost){ c.shadowColor=C.cyan; c.shadowBlur=8; }
+  const g=c.createLinearGradient(0,-10,0,20); g.addColorStop(0,'#4a3cb0'); g.addColorStop(1,'#1a1450'); c.fillStyle=g;
+  c.beginPath(); c.moveTo(-7,-9); c.lineTo(7,-9); c.quadraticCurveTo(10,6,11+wv*0.4,20); c.lineTo(-12+wv,20); c.quadraticCurveTo(-11,4,-7,-9); c.closePath(); c.fill(); c.shadowBlur=0;
+  c.strokeStyle=C.cyan; c.lineWidth=1.2; c.globalAlpha=(ghost?0.5:0.9);
+  c.beginPath(); c.moveTo(-4,-8); c.quadraticCurveTo(-8,6,-9+wv,19); c.moveTo(1,-8); c.quadraticCurveTo(-1,8,0+wv*0.5,19); c.moveTo(5,-8); c.quadraticCurveTo(8,6,8+wv*0.3,19); c.stroke();
+  c.strokeStyle=C.violet; c.beginPath(); c.moveTo(-7,2); c.quadraticCurveTo(0,6,9,3); c.stroke(); c.globalAlpha=ghost?0.6:1;
+  c.fillStyle='#2a2170'; c.beginPath(); c.arc(0,-16,7.5,0,7); c.fill(); c.fillStyle='#f1dcc9'; c.beginPath(); c.arc(2.5,-15,4.2,0,7); c.fill();
+  c.strokeStyle=C.cyan; c.lineWidth=1.5; c.beginPath(); c.moveTo(-5,-20); c.quadraticCurveTo(-11,-12,-9+wv*0.6,-2); c.stroke();
+  // Chronal Loom-Bow
+  c.strokeStyle='#bff6ff'; c.lineWidth=2.2; c.beginPath(); c.arc(8,-3,13,-1.25,1.25); c.stroke();
+  c.strokeStyle='rgba(255,224,138,.9)'; c.lineWidth=1; c.beginPath(); c.moveTo(8+Math.cos(-1.25)*13,-3+Math.sin(-1.25)*13); c.lineTo(8+(p.swing>0?4:9),-3); c.lineTo(8+Math.cos(1.25)*13,-3+Math.sin(1.25)*13); c.stroke();
+  c.restore();
+}
+function drawPlayer(c,p){
+  if(p.dangling){ const sw=Math.sin(G.t*3)*10; c.save(); c.translate(sw,0); c.globalAlpha=0.9; (p.id?drawLyra:drawKaelen)(c,p,false);
+    c.strokeStyle=p.dangleT<3?'#ff4a3a':C.thread; c.lineWidth=3; c.beginPath(); c.arc(p.x,p.y,30,-Math.PI/2,-Math.PI/2+Math.PI*2*(p.dangleT/rescueWindow())); c.stroke();
+    if(p.reelProg>0){ c.strokeStyle=C.cyan; c.beginPath(); c.arc(p.x,p.y,36,-Math.PI/2,-Math.PI/2+Math.PI*2*p.reelProg); c.stroke(); }
+    c.fillStyle='#fff'; c.font='bold 13px '+FONT_UI; c.textAlign='center'; c.fillText(p.dangleT.toFixed(1),p.x,p.y-40); c.restore(); return; }
+  if(p.inv>0&&Math.floor(G.t*20)%2&&!p.rew) c.globalAlpha=0.5;
+  if(p.rew) c.globalAlpha=0.55;
+  (p.id?drawLyra:drawKaelen)(c,p,false); c.globalAlpha=1;
+  if(G.mode==='solo'&&G.active===p.id){ c.fillStyle=p.id?C.cyan:C.amber; const y=p.y-p.gd*36+Math.sin(G.t*5)*2; c.beginPath(); c.moveTo(p.x-6,y-6*p.gd); c.lineTo(p.x+6,y-6*p.gd); c.lineTo(p.x,y+2*p.gd); c.closePath(); c.fill(); }
+  if(p.stun>0){ c.strokeStyle=C.violet; c.lineWidth=1.5; c.beginPath(); c.arc(p.x,p.y-30*p.gd,8,G.t*10,G.t*10+4); c.stroke(); }
+}
+
+function drawTether(c){
+  const [a,b]=G.p, d=dist(a,b), mx=tetherMax(), slack=clamp(1-d/mx,0,1), strain=G.strain>0||a.dangling||b.dangling;
+  const mxp=(a.x+b.x)/2, myp=(a.y+b.y)/2+slack*70+Math.sin(G.t*2.4)*4*slack;
+  c.save(); c.lineCap='round'; c.shadowColor=strain?'#ff5a3a':C.thread; c.shadowBlur=14;
+  c.strokeStyle=strain?(Math.floor(G.t*10)%2?'#ff6a4a':'#fff3c8'):'rgba(255,224,138,.95)'; c.lineWidth=2.6+Math.sin(G.t*6)*0.6;
+  c.beginPath(); c.moveTo(a.x,a.y-2); c.quadraticCurveTo(mxp,myp,b.x,b.y-2); c.stroke();
+  c.shadowBlur=0; c.strokeStyle='rgba(255,255,255,.8)'; c.lineWidth=0.8; c.beginPath(); c.moveTo(a.x,a.y-2); c.quadraticCurveTo(mxp,myp,b.x,b.y-2); c.stroke();
+  const f=(G.t*0.6)%1, bx=(1-f)*(1-f)*a.x+2*(1-f)*f*mxp+f*f*b.x, by=(1-f)*(1-f)*(a.y-2)+2*(1-f)*f*myp+f*f*(b.y-2);
+  c.fillStyle='#fff'; c.beginPath(); c.arc(bx,by,2.5,0,7); c.fill(); c.restore();
+}
+
+function drawVespera(c,b){
+  const t=G.t; c.save(); c.translate(b.x,b.y); if(b.dead) c.globalAlpha=clamp(1-b.dieT/3,0,1);
+  if(b.hurt>0) c.translate(rnd(-3,3),rnd(-3,3));
+  // trailing chronal threads
+  c.strokeStyle='rgba(60,20,110,.9)'; c.lineWidth=3;
+  for(let i=-3;i<=3;i++){ c.beginPath(); c.moveTo(i*9,70); c.quadraticCurveTo(i*16+Math.sin(t*2+i)*14,120,i*12+Math.sin(t*1.4+i*2)*22,170); c.stroke(); }
+  // six arms of violet energy
+  for(let i=0;i<6;i++){ const s=i<3?-1:1, k=i%3, by=-50+k*34, ex=s*(96+k*10+Math.sin(t*2+i)*14), ey=by-30+k*40+Math.cos(t*1.7+i)*18;
+    c.strokeStyle=C.violet; c.shadowColor=C.violet; c.shadowBlur=14; c.lineWidth=5; c.beginPath(); c.moveTo(s*18,by); c.quadraticCurveTo(s*60,by-40+Math.sin(t*3+i)*10,ex,ey); c.stroke();
+    c.shadowBlur=0; c.fillStyle='#1a0f2e'; c.strokeStyle='#cbb6ff'; c.lineWidth=1.2; c.beginPath(); c.moveTo(ex,ey-9); c.lineTo(ex+s*14,ey+2); c.lineTo(ex+s*3,ey+11); c.lineTo(ex-s*6,ey+2); c.closePath(); c.fill(); c.stroke(); }
+  // body of jagged dark glass: two shattered hourglass halves
+  c.fillStyle='#120a22'; c.strokeStyle='#7b4fe0'; c.lineWidth=2;
+  c.beginPath(); c.moveTo(-34,-62); c.lineTo(-10,-74); c.lineTo(8,-66); c.lineTo(36,-70); c.lineTo(22,-30); c.lineTo(6,-4); c.lineTo(-8,-6); c.lineTo(-26,-34); c.closePath(); c.fill(); c.stroke();
+  c.beginPath(); c.moveTo(-6,2); c.lineTo(8,0); c.lineTo(30,36); c.lineTo(40,76); c.lineTo(14,70); c.lineTo(-4,86); c.lineTo(-22,72); c.lineTo(-38,78); c.lineTo(-28,34); c.closePath(); c.fill(); c.stroke();
+  c.strokeStyle='rgba(203,182,255,.5)'; c.lineWidth=1; c.beginPath(); c.moveTo(-20,-56); c.lineTo(2,-30); c.lineTo(20,-60); c.moveTo(-18,60); c.lineTo(4,24); c.lineTo(24,62); c.moveTo(4,24); c.lineTo(-2,80); c.stroke();
+  c.fillStyle=C.violet; for(let i=0;i<5;i++){ const f=(t*0.7+i*0.2)%1; c.globalAlpha=(b.dead?0.3:1)*(1-f); c.fillRect(-1+Math.sin(i*9)*5*f,-2+f*60,2.5,2.5); } c.globalAlpha=b.dead?clamp(1-b.dieT/3,0,1):1;
+  // head shard + eyes
+  c.fillStyle='#0d071a'; c.strokeStyle='#7b4fe0'; c.lineWidth=2; c.beginPath(); c.moveTo(0,-112); c.lineTo(16,-90); c.lineTo(8,-72); c.lineTo(-8,-72); c.lineTo(-16,-90); c.closePath(); c.fill(); c.stroke();
+  c.fillStyle='#e9d6ff'; c.shadowColor=C.violet; c.shadowBlur=12; c.fillRect(-9,-92,6,3); c.fillRect(3,-92,6,3); c.shadowBlur=0;
+  // halo of floating broken clock hands
+  c.strokeStyle='#cbb6ff'; c.lineCap='round';
+  for(let i=0;i<7;i++){ const a=t*0.5*(i%2?1:-1)+i*0.9, r1=118+(i%3)*8, len=i%2?30:18; c.lineWidth=i%2?3:2; const x1=Math.cos(a)*r1, y1=Math.sin(a)*r1*0.9-10;
+    c.beginPath(); c.moveTo(x1,y1); c.lineTo(x1+Math.cos(a+1.2)*len,y1+Math.sin(a+1.2)*len); c.stroke(); }
+  // invulnerable shield of woven echoes
+  if(b.shield&&!b.dead){ c.lineWidth=2.5; c.strokeStyle='rgba(190,150,255,'+(0.6+0.25*Math.sin(t*4))+')'; c.fillStyle='rgba(164,91,255,.12)';
+    c.beginPath(); for(let i=0;i<6;i++){ const a=i*Math.PI/3+t*0.2; c.lineTo(Math.cos(a)*112,Math.sin(a)*138-6); } c.closePath(); c.fill(); c.stroke();
+    c.lineWidth=1; c.strokeStyle='rgba(190,150,255,.35)'; for(let i=0;i<6;i++){ const a=i*Math.PI/3+t*0.2, a2=a+Math.PI*2/3; c.beginPath(); c.moveTo(Math.cos(a)*112,Math.sin(a)*138-6); c.lineTo(Math.cos(a2)*112,Math.sin(a2)*138-6); c.stroke(); } }
+  c.restore();
+}
+
+function drawWorld(c,vi,camX,camY){
+  const p=G.p[vi], era=p.era, fut=era==='future', t=G.t;
+  // gravity fields
+  for(const z of L.zones){ const inv=zoneInv(z), fl=zoneFlipIn(z), x=z.x*TS,y=z.y*TS,w=z.w*TS,h=z.h*TS;
+    c.fillStyle=inv?'rgba(164,91,255,.13)':'rgba(79,227,255,.07)'; c.fillRect(x,y,w,h);
+    if(fl<1&&Math.floor(t*10)%2){ c.fillStyle='rgba(255,255,255,.08)'; c.fillRect(x,y,w,h); }
+    c.fillStyle=inv?'rgba(200,160,255,.5)':'rgba(140,230,255,.4)';
+    for(let ax=x+40;ax<x+w;ax+=80) for(let ay=y+40;ay<y+h;ay+=90){ const oy=((t*40)%90)*(inv?-1:1); const yy=ay+oy; if(yy<y+8||yy>y+h-8) continue; c.beginPath(); c.moveTo(ax-6,yy-(inv?-5:5)); c.lineTo(ax+6,yy-(inv?-5:5)); c.lineTo(ax,yy+(inv?-6:6)); c.closePath(); c.fill(); }
+    c.strokeStyle=inv?'rgba(164,91,255,.6)':'rgba(79,227,255,.4)'; c.lineWidth=1.5; c.setLineDash([8,6]); c.strokeRect(x,y,w,h); c.setLineDash([]);
+    c.fillStyle='#fff'; c.font='bold 12px '+FONT_UI; c.textAlign='center'; c.fillText((inv?'GRAVITY ▲ ':'GRAVITY ▼ ')+'· shifts in '+fl.toFixed(1)+'s',x+120,y+h-8); }
+  // tiles
+  const tx0=Math.max(0,Math.floor(camX/TS)), tx1=Math.min(L.w-1,Math.floor((camX+VIEW_W)/TS));
+  for(let ty=0;ty<L.h;ty++){ const row=L.g[ty]; for(let tx=tx0;tx<=tx1;tx++){ const ch=row[tx]; if(ch!=='.') drawTile(c,ch,tx,ty,era); } }
+  // anchor points
+  for(const a of G.anchors){ c.save(); c.translate(a.x,a.y+20); const on=a.active, cur=G.anchor===a;
+    c.fillStyle=on?'#6a4a16':'#2a2a44'; c.beginPath(); c.moveTo(-9,0); c.lineTo(-6,-40); c.lineTo(0,-50); c.lineTo(6,-40); c.lineTo(9,0); c.closePath(); c.fill();
+    c.strokeStyle=on?C.gold:'#6a70a0'; c.lineWidth=1.5; c.stroke();
+    if(on){ c.shadowColor=C.gold; c.shadowBlur=cur?16:6; } c.fillStyle=on?C.gold:'#6a70a0'; c.beginPath(); c.moveTo(-4,-34); c.lineTo(4,-34); c.lineTo(0,-28); c.lineTo(4,-22); c.lineTo(-4,-22); c.lineTo(0,-28); c.closePath(); c.fill(); c.shadowBlur=0;
+    if(cur){ c.strokeStyle='rgba(255,215,106,.6)'; c.beginPath(); c.arc(0,-28,14+Math.sin(t*3)*3,0,7); c.stroke(); }
+    c.restore(); }
+  // Prime Loom
+  const lm=G.loom;
+  if(lm){ c.save(); c.translate(lm.x,lm.y); const on=lm.anchored, pulse=0.6+0.4*Math.sin(t*3);
+    if(on){ c.globalAlpha=0.35; c.fillStyle=C.gold; for(let i=0;i<10;i++){ const a=i*Math.PI/5+t*0.3; c.beginPath(); c.moveTo(0,0); c.lineTo(Math.cos(a)*180,Math.sin(a)*180); c.lineTo(Math.cos(a+0.12)*180,Math.sin(a+0.12)*180); c.closePath(); c.fill(); } c.globalAlpha=1; }
+    c.shadowColor=C.gold; c.shadowBlur=on?30:10*pulse; c.strokeStyle=on?'#fff0b8':'#b8862e'; c.lineWidth=6;
+    c.beginPath(); c.moveTo(-36,56); c.lineTo(-36,-20); c.quadraticCurveTo(0,-74,36,-20); c.lineTo(36,56); c.stroke(); c.lineWidth=4; c.beginPath(); c.moveTo(-44,56); c.lineTo(44,56); c.moveTo(-36,-14); c.lineTo(36,-14); c.stroke();
+    c.shadowBlur=0; c.lineWidth=1.3;
+    for(let i=-4;i<=4;i++){ c.strokeStyle=on?'rgba(255,240,184,.95)':'rgba(255,215,106,'+(0.25+0.3*Math.abs(Math.sin(t*2+i)))+')'; c.beginPath(); c.moveTo(i*7,-14); c.quadraticCurveTo(i*7+(on?0:Math.sin(t*4+i)*5),20,i*7,54); c.stroke(); }
+    c.fillStyle=on?'#fff':C.gold; c.beginPath(); c.arc(0,-34,7,0,7); c.fill();
+    if(G.channel>0&&!on){ c.strokeStyle='#fff'; c.lineWidth=4; c.beginPath(); c.arc(0,10,60,-Math.PI/2,-Math.PI/2+Math.PI*2*G.channel); c.stroke(); }
+    c.fillStyle='#fff'; c.font='bold 12px '+FONT_UI; c.textAlign='center';
+    if(!on){ const near=G.p.filter(q=>!q.dangling&&Math.hypot(q.x-lm.x,q.y-lm.y)<150).length;
+      c.fillText(!G.spool?'PRIME LOOM — needs an Aether Spool':near<2?'PRIME LOOM — both Archivists must be here':'ANCHORING…',0,-82); }
+    c.restore(); }
+  // plates
+  for(const pl of G.plates){ c.fillStyle=pl.down?C.gold:'#6a5a8a'; c.fillRect(pl.x-14,pl.y-(pl.down?2:6),28,pl.down?2:6); c.fillStyle=pl.down?'#fff':C.violet; c.fillRect(pl.x-10,pl.y-(pl.down?3:7),20,1.5); }
+  // temporal gears (target notch only survives in the past)
+  for(const g of G.gears){ const ok=g.s===0, r=24+(g.pop>0?3:0);
+    c.save(); if(ok){ c.shadowColor=C.gold; c.shadowBlur=18; }
+    gearPath(c,g.x,g.y,r,10,g.rot); c.fillStyle=fut?(ok?'#c8922e':'#7a4a1c'):(ok?'#ffd76a':'#b88a3a'); c.fill(); c.strokeStyle=fut?'#3a2210':'#5a4416'; c.lineWidth=2; c.stroke(); c.shadowBlur=0;
+    c.fillStyle='#1a1208'; c.beginPath(); c.arc(g.x,g.y,7,0,7); c.fill();
+    c.strokeStyle='#fff'; c.lineWidth=3; c.beginPath(); c.moveTo(g.x,g.y); c.lineTo(g.x+Math.sin(g.rot)*17,g.y-Math.cos(g.rot)*17); c.stroke();
+    if(!fut||ok){ c.fillStyle=C.gold; c.beginPath(); c.moveTo(g.x,g.y-r-3); c.lineTo(g.x-6,g.y-r-13); c.lineTo(g.x+6,g.y-r-13); c.closePath(); c.fill(); }
+    else { c.fillStyle='rgba(255,179,71,.8)'; c.font='bold 12px '+FONT_UI; c.textAlign='center'; c.fillText('?',g.x,g.y-r-6); }
+    c.restore(); }
+  // scholars looping in time pockets
+  for(const s of G.scholars){ if(s.rescued) continue; const lp=(t*0.8+s.ph)%1;
+    c.save(); c.translate(s.x,s.y); c.fillStyle='rgba(79,227,255,.10)'; c.beginPath(); c.arc(0,0,30,0,7); c.fill();
+    c.strokeStyle='rgba(79,227,255,.8)'; c.lineWidth=1.5; c.setLineDash([6,5]); c.lineDashOffset=-t*30; c.beginPath(); c.arc(0,0,30,0,7); c.stroke(); c.setLineDash([]);
+    c.strokeStyle='rgba(255,215,106,.7)'; c.beginPath(); c.arc(0,0,30,-Math.PI/2,-Math.PI/2+lp*Math.PI*2); c.stroke();
+    for(let k=2;k>=0;k--){ const q=(lp-k*0.12+1)%1, ox=Math.sin(q*Math.PI*2)*12; c.globalAlpha=k?0.25:1; c.fillStyle='#e8e2d0'; c.beginPath(); c.moveTo(ox-6,14); c.lineTo(ox-3,-4); c.lineTo(ox+3,-4); c.lineTo(ox+6,14); c.closePath(); c.fill(); c.fillStyle='#f1dcc9'; c.beginPath(); c.arc(ox,-9,4.5,0,7); c.fill(); c.fillStyle=C.gold; c.fillRect(ox-4,2,8,1.5); }
+    c.globalAlpha=1; c.restore(); }
+  // anvils
+  for(const a of G.anvils){ c.save(); c.translate(a.x,a.y); if(a.rew) c.globalAlpha=0.6; c.fillStyle=fut?'#7a4a1c':'#a8782e'; rr(c,-30,-30,60,60,5); c.fill(); c.strokeStyle=C.gold; c.lineWidth=2; c.stroke();
+    gearPath(c,0,0,17,8,a.x*0.03); c.strokeStyle='#3a2210'; c.stroke(); c.fillStyle='#3a2210'; for(const [x,y] of [[-23,-23],[23,-23],[-23,23],[23,23]]){ c.beginPath(); c.arc(x,y,2.5,0,7); c.fill(); } c.restore(); }
+  // debris
+  for(const d of G.debris){ c.save(); c.translate(d.x,d.y); c.rotate(d.rot); c.fillStyle=fut?'#5a4636':'#7a7f9a'; c.beginPath(); c.moveTo(-13,-6); c.lineTo(-3,-13); c.lineTo(12,-8); c.lineTo(13,7); c.lineTo(2,13); c.lineTo(-11,9); c.closePath(); c.fill();
+    c.strokeStyle=d.frozen>0?C.amber:'rgba(0,0,0,.5)'; c.lineWidth=d.frozen>0?2.5:1; c.stroke(); c.restore();
+    if(d.frozen>0){ c.fillStyle=C.amber; c.fillRect(d.x-13,d.y+16,26*clamp(d.frozen/stasisDur(),0,1),2); } }
+  for(const d of G.droppers){ c.fillStyle=fut?'#22140c':'#2a2f6a'; c.beginPath(); c.moveTo(d.x-16,d.y-12); c.lineTo(d.x+16,d.y-12); c.lineTo(d.x+8,d.y+6); c.lineTo(d.x-8,d.y+6); c.closePath(); c.fill(); staticNoise(c,d.x-10,d.y-8,20,10,1,0.3); }
+  // spools
+  for(const s of G.spools) drawSpool(c,s.x,s.y+Math.sin(t*4)*3,1);
+  // stasis fields
+  for(const f of G.fields){ const a=clamp(f.life/f.max,0,1); c.fillStyle='rgba(255,179,71,'+(0.06+0.06*a)+')'; c.beginPath(); c.arc(f.x,f.y,f.r,0,7); c.fill();
+    c.strokeStyle='rgba(255,215,106,'+(0.3+0.5*a)+')'; c.lineWidth=2; c.beginPath(); c.arc(f.x,f.y,f.r,-Math.PI/2,-Math.PI/2+Math.PI*2*a); c.stroke();
+    c.lineWidth=1; for(let i=0;i<12;i++){ const an=i*Math.PI/6; c.beginPath(); c.moveTo(f.x+Math.cos(an)*(f.r-10),f.y+Math.sin(an)*(f.r-10)); c.lineTo(f.x+Math.cos(an)*f.r,f.y+Math.sin(an)*f.r); c.stroke(); } }
+  // Hollow Ticks
+  for(const k of G.ticks){ c.save(); c.translate(k.x,k.y); if(k.blink>0) c.globalAlpha=0.25;
+    c.shadowColor=C.violet; c.shadowBlur=10; c.fillStyle='rgba(20,10,40,.85)'; c.beginPath(); c.arc(0,0,13,0,7); c.fill(); c.shadowBlur=0;
+    gearPath(c,0,0,15,9,k.frozen>0?0:-t*3); c.strokeStyle=k.frozen>0?C.amber:'#cbb6ff'; c.lineWidth=1.6; c.stroke();
+    c.strokeStyle='#fff'; c.lineWidth=1.5; const a=k.frozen>0?0:-t*6; c.beginPath(); c.moveTo(0,0); c.lineTo(Math.cos(a)*9,Math.sin(a)*9); c.moveTo(0,0); c.lineTo(Math.cos(a*0.3)*6,Math.sin(a*0.3)*6); c.stroke();
+    c.fillStyle='rgba(164,91,255,.5)'; c.beginPath(); c.moveTo(-10,10); c.quadraticCurveTo(-6+Math.sin(t*5)*3,24,0,16); c.quadraticCurveTo(6+Math.sin(t*5+1)*3,26,10,10); c.closePath(); c.fill();
+    c.restore(); }
+  // Rift Guardians
+  for(const g of G.guards){ c.save(); c.translate(g.x,g.y); if(g.hurt>0) c.translate(rnd(-2,2),rnd(-2,2));
+    c.shadowColor=g.frozen>0?C.amber:C.violet; c.shadowBlur=18; c.fillStyle='#160c2a'; c.beginPath(); for(let i=0;i<12;i++){ const a=i*Math.PI/6+(g.frozen>0?0:t*0.6), r=i%2?17:31; c.lineTo(Math.cos(a)*r,Math.sin(a)*r); } c.closePath(); c.fill();
+    c.shadowBlur=0; c.strokeStyle=g.frozen>0?C.amber:'#b98cff'; c.lineWidth=2; c.stroke();
+    c.strokeStyle='rgba(255,215,106,.8)'; c.lineWidth=1.5; c.beginPath(); c.arc(0,0,36,t*1.5,t*1.5+4.2); c.stroke();
+    c.fillStyle='#fff'; c.beginPath(); c.arc(0,0,6+Math.sin(t*6)*1.5,0,7); c.fill(); c.fillStyle=C.violet; c.beginPath(); c.arc(0,0,3,0,7); c.fill();
+    c.fillStyle='rgba(0,0,0,.6)'; c.fillRect(-24,-46,48,5); c.fillStyle=C.violet; c.fillRect(-24,-46,48*clamp(g.hp/g.max,0,1),5);
+    c.restore(); }
+  if(G.boss) drawVespera(c,G.boss);
+  // projectiles
+  for(const s of G.shots){ c.save(); c.translate(s.x,s.y); if(s.kind==='hand'){ c.rotate(Math.atan2(s.vy,s.vx)); c.shadowColor=C.violet; c.shadowBlur=10; c.fillStyle=s.frozen>0?C.amber:'#e9d6ff'; c.beginPath(); c.moveTo(16,0); c.lineTo(-10,-4); c.lineTo(-14,0); c.lineTo(-10,4); c.closePath(); c.fill(); }
+    else { c.shadowColor=C.violet; c.shadowBlur=12; c.fillStyle=s.frozen>0?C.amber:C.violet; c.beginPath(); c.arc(0,0,7,0,7); c.fill(); c.fillStyle='#fff'; c.beginPath(); c.arc(0,0,3,0,7); c.fill(); }
+    c.restore(); }
+  for(const a of G.arrows){ const an=Math.atan2(a.vy,a.vx); c.save(); c.translate(a.x,a.y); c.rotate(an); c.shadowColor=C.cyan; c.shadowBlur=8; c.strokeStyle='#dffbff'; c.lineWidth=2; c.beginPath(); c.moveTo(-14,0); c.lineTo(6,0); c.stroke(); c.fillStyle=C.cyan; c.beginPath(); c.moveTo(10,0); c.lineTo(3,-3.5); c.lineTo(3,3.5); c.closePath(); c.fill(); c.restore(); }
+  // Echo Bloom decoy
+  if(G.decoy){ const d=G.decoy; c.save(); c.globalAlpha=0.35+0.2*Math.sin(t*8); drawLyra(c,{x:d.x,y:d.y,face:d.face,gd:1,anim:t,vx:0,swing:0},true); c.globalAlpha=1;
+    c.strokeStyle='rgba(79,227,255,.8)'; c.lineWidth=1.5; c.beginPath(); c.arc(d.x,d.y,28,-Math.PI/2,-Math.PI/2+Math.PI*2*d.life/d.max); c.stroke(); c.restore(); }
+  for(const b of G.beams){ c.strokeStyle='rgba(79,227,255,'+clamp(b.t/0.4,0,1)+')'; c.lineWidth=3; c.setLineDash([10,6]); c.lineDashOffset=t*120; c.beginPath(); c.moveTo(b.x1,b.y1); c.lineTo(b.x2,b.y2); c.stroke(); c.setLineDash([]); }
+  drawTether(c);
+  drawPlayer(c,G.p[1-vi]); drawPlayer(c,p);
+  for(const q of G.parts){ c.globalAlpha=clamp(q.life/q.max,0,1); c.fillStyle=q.col; c.fillRect(q.x-q.size/2,q.y-q.size/2,q.size,q.size); } c.globalAlpha=1;
+  for(const r of G.rings){ const f=r.t/r.dur, rad=r.max*f; c.lineWidth=10*(1-f)+1; c.strokeStyle='rgba(255,224,138,'+(1-f)+')'; c.beginPath(); c.arc(r.x,r.y,rad,0,7); c.stroke(); c.strokeStyle='rgba(164,91,255,'+(1-f)+')'; c.beginPath(); c.arc(r.x,r.y,rad*0.8,0,7); c.stroke(); }
+  c.font='bold 13px '+FONT_UI; c.textAlign='center';
+  for(const f of G.floats){ c.globalAlpha=clamp(f.t,0,1); c.fillStyle='rgba(0,0,0,.7)'; c.fillText(f.text,f.x+1,f.y+1); c.fillStyle=f.col; c.fillText(f.text,f.x,f.y); } c.globalAlpha=1;
+  // Chrono-Surge wavefront
+  const s=G.surge; if(s&&!s.done){ const g=c.createLinearGradient(s.x-260,0,s.x,0); g.addColorStop(0,'rgba(255,255,255,0)'); g.addColorStop(1,'rgba(255,255,255,.9)'); c.fillStyle=g; c.fillRect(s.x-260,0,260,L.h*TS); staticNoise(c,s.x-300,0,320,L.h*TS,160,0.8); }
+}
+function drawSpool(c,x,y,s){ c.save(); c.translate(x,y); c.scale(s,s); c.shadowColor=C.gold; c.shadowBlur=12; c.fillStyle='#8a5a1c'; c.fillRect(-9,-11,18,4); c.fillRect(-9,7,18,4); c.fillStyle=C.gold; c.fillRect(-6,-7,12,14); c.shadowBlur=0; c.strokeStyle=C.cyan; c.lineWidth=1; for(let i=-5;i<=5;i+=2.5){ c.beginPath(); c.moveTo(-6,i); c.lineTo(6,i+1.5); c.stroke(); } c.restore(); }
+
+function drawView(vi){
+  const c=ctx, p=G.p[vi], x0=vi?VIEW_W+SEAM:0;
+  let camX=clamp(p.camX,0,Math.max(0,L.w*TS-VIEW_W)), camY=clamp(p.y-VIEW_H*0.55,0,Math.max(0,L.h*TS-VIEW_H));
+  if(G.shake>0){ camX+=rnd(-1,1)*G.shake*8; camY+=rnd(-1,1)*G.shake*8; }
+  c.save(); c.beginPath(); c.rect(x0,HUD_H,VIEW_W,VIEW_H); c.clip();
+  drawBg(c,p.era,camX,x0,HUD_H,VIEW_W,VIEW_H,G.t);
+  c.save(); c.translate(x0-camX,HUD_H-camY); drawWorld(c,vi,camX,camY); c.restore();
+  // the Great Unraveling eats at the edges as the timer runs down
+  const dec=1-G.decay/(G.speedrun?DECAY_SECONDS/2:DECAY_SECONDS); if(dec>0.02){ staticNoise(c,x0,HUD_H,VIEW_W,26,dec*40,0.5); staticNoise(c,x0,H-30,VIEW_W,30,dec*40,0.5); }
+  // view label
+  const col=vi?C.cyan:C.amber; c.fillStyle='rgba(0,0,0,.55)'; rr(c,x0+10,HUD_H+10,vi?206:214,24,6); c.fill();
+  c.fillStyle=col; c.font='bold 12px '+FONT_UI; c.textAlign='left'; c.fillText(vi?'LYRA · THE PRISTINE PAST':'KAELEN · THE RUINED FUTURE',x0+20,HUD_H+27);
+  if(G.mode==='solo'){ c.textAlign='right'; c.fillStyle=G.active===vi?'#fff':'rgba(255,255,255,.55)'; c.fillText(G.active===vi?'● YOU CONTROL':(G.follow?'partner: following':'partner: holding'),x0+VIEW_W-14,HUD_H+27); }
+  // off-screen partner arrow
+  const o=G.p[1-vi], sx=o.x-camX; if(sx<0||sx>VIEW_W){ const right=sx>VIEW_W, ax=x0+(right?VIEW_W-18:18), ay=clamp(o.y-camY+HUD_H,HUD_H+50,H-70);
+    c.fillStyle=vi?C.amber:C.cyan; c.beginPath(); c.moveTo(ax+(right?10:-10),ay); c.lineTo(ax+(right?-6:6),ay-9); c.lineTo(ax+(right?-6:6),ay+9); c.closePath(); c.fill();
+    c.font='bold 11px '+FONT_UI; c.textAlign=right?'right':'left'; c.fillText(o.name+' '+Math.round(Math.abs(o.x-p.x)/TS)+'m',ax+(right?-12:12),ay+4); }
+  c.restore();
+}
+
+function chip(x,y,w,h,key,label,cd,cdMax,col,hot){
+  const c=ctx, ready=cd<=0; c.fillStyle=ready?'rgba(255,255,255,.08)':'rgba(0,0,0,.45)'; rr(c,x,y,w,h,7); c.fill();
+  if(!ready){ c.save(); rr(c,x,y,w,h,7); c.clip(); c.fillStyle='rgba(255,255,255,.14)'; c.fillRect(x,y,w*(1-clamp(cd/cdMax,0,1)),h); c.restore(); }
+  c.strokeStyle=hot?'#fff':ready?col:'rgba(255,255,255,.2)'; c.lineWidth=hot?2.5:1.5; rr(c,x,y,w,h,7); c.stroke();
+  c.fillStyle=ready?col:'rgba(255,255,255,.4)'; rr(c,x+5,y+5,20,20,4); c.fill(); c.fillStyle='#120a08'; c.font='bold 13px '+FONT_UI; c.textAlign='center'; c.fillText(key,x+15,y+20);
+  c.fillStyle=ready?'#fff':'rgba(255,255,255,.5)'; c.font='bold 11px '+FONT_UI; c.textAlign='left'; const ws=label.split(' '); c.fillText(ws[0],x+30,y+16); if(ws[1]) c.fillText(ws.slice(1).join(' '),x+30,y+29);
+  if(!ready){ c.fillStyle='#fff'; c.font='10px '+FONT_UI; c.textAlign='right'; c.fillText(cd.toFixed(1),x+w-5,y+h-5); }
+}
+function drawHUD(){
+  const c=ctx, K=G.p[0], Y=G.p[1];
+  const g=c.createLinearGradient(0,0,W,0); g.addColorStop(0,'#2a1508'); g.addColorStop(0.5,'#100b18'); g.addColorStop(1,'#0e1040'); c.fillStyle=g; c.fillRect(0,0,W,HUD_H);
+  c.fillStyle=C.gold; c.fillRect(0,HUD_H-2,W,2);
+  // a recent forward/reverse cast opens the Paradox window for the other Archivist
+  let hotK=false,hotY=false; for(const e of G.tev) if(G.t-e.t<PARADOX_WINDOW&&G.t-G.lastParadox>1){ if(e.kind==='rev') hotK=true; else hotY=true; }
+  c.font='bold 14px '+FONT_T; c.textAlign='left'; c.fillStyle=C.amber; c.fillText('KAELEN',16,24); c.font='11px '+FONT_UI; c.fillStyle='rgba(255,220,170,.75)'; c.fillText('Vanguard of Rust · forward time',84,24);
+  const cw=95; chip(14,36,cw,42,'F','Pendulum Hammer',K.cd.atk,0.42,C.amber,false); chip(14+cw+5,36,cw,42,'G','Stasis Slam',K.cd.a1,cdv(8),C.amber,hotK); chip(14+(cw+5)*2,36,cw,42,'H','Forward Surge',K.cd.a2,cdv(3),C.amber,hotK); chip(14+(cw+5)*3,36,cw,42,'R','Reel Thread',0,1,C.thread,Y.dangling);
+  c.font='bold 14px '+FONT_T; c.textAlign='right'; c.fillStyle=C.cyan; c.fillText('LYRA',W-16,24); c.font='11px '+FONT_UI; c.fillStyle='rgba(190,230,255,.75)'; c.fillText('Weaver of Silk · reverse time',W-62,24);
+  const rx=W-14-(cw+5)*4+5; chip(rx,36,cw,42,'J','Chronal Loom-Bow',Y.cd.atk,0.34,C.cyan,false); chip(rx+cw+5,36,cw,42,'K','Rewind Tether',Y.cd.a1,cdv(4),C.cyan,hotY||K.dangling); chip(rx+(cw+5)*2,36,cw,42,'L','Echo Bloom',Y.cd.a2,cdv(7),C.cyan,hotY); chip(rx+(cw+5)*3,36,cw,42,'I','Reel Thread',0,1,C.thread,K.dangling);
+  // centre: sector, Decay Timer, progress
+  c.textAlign='center'; c.fillStyle='rgba(255,240,210,.85)'; c.font='bold 11px '+FONT_UI; c.fillText((L.arena?'FINALE':'SECTOR '+L.num)+' · '+L.name.toUpperCase()+(G.speedrun?'  ·  FRACTURED SPEEDRUN '+fmtTime(G.runTime):''),W/2,15);
+  const low=G.decay<30, mid=G.decay<120; c.font='bold 30px '+FONT_T; c.fillStyle=G.surge?'#fff':low?(Math.floor(G.t*4)%2?'#ff4a3a':'#fff'):mid?C.fire:C.gold;
+  c.fillText(G.surge?'CHRONO-SURGE':fmtTime(G.decay),W/2,47); c.font='bold 9px '+FONT_UI; c.fillStyle='rgba(255,255,255,.6)'; c.fillText(G.surge?'UNANCHORED PLATFORMS ERASED':'DECAY TIMER — CHRONO-SURGE AT 0:00',W/2,59);
+  // Prime Looms
+  for(let i=0;i<5;i++){ const x=446+i*20,y=74,on=i<G.looms; c.strokeStyle=on?C.gold:'rgba(255,215,106,.4)'; c.fillStyle=C.gold; c.lineWidth=1.8; c.beginPath(); c.moveTo(x-6,y+8); c.lineTo(x-6,y-3); c.quadraticCurveTo(x,y-11,x+6,y-3); c.lineTo(x+6,y+8); c.stroke(); if(on){ c.fillRect(x-3,y-3,1.5,11); c.fillRect(x-0.5,y-4,1.5,12); c.fillRect(x+2,y-3,1.5,11); } }
+  c.font='bold 10px '+FONT_UI; c.textAlign='left'; c.fillStyle='rgba(255,255,255,.75)'; c.fillText('LOOMS '+G.looms+'/5',542,78);
+  if(G.spool) drawSpool(c,612,74,0.75); else { c.strokeStyle='rgba(255,215,106,.4)'; c.lineWidth=1.5; c.strokeRect(606,66,12,16); }
+  c.fillStyle=G.spool?C.gold:'rgba(255,255,255,.55)'; c.fillText(G.spool?'SPOOL':'NO SPOOL',626,78);
+  c.fillStyle='rgba(255,255,255,.75)'; c.fillText('SCHOLARS '+G.stats.scholars,690,78);
+  // Soul-Thread tension
+  const a=G.p[0],b=G.p[1], d=(a.dangling||b.dangling)?1:clamp(dist(a,b)/tetherMax(),0,1.2), bx=768,bw=70;
+  c.fillStyle='rgba(0,0,0,.5)'; c.fillRect(bx,70,bw,7); c.fillStyle=d>1?'#ff4a3a':d>0.8?C.fire:C.thread; c.fillRect(bx,70,bw*Math.min(1,d),7); c.strokeStyle='rgba(255,224,138,.6)'; c.lineWidth=1; c.strokeRect(bx,70,bw,7);
+  c.fillStyle='rgba(255,255,255,.75)'; c.font='bold 9px '+FONT_UI; c.fillText('THREAD',bx,66);
+  // seam between eras = the Soul-Thread
+  c.fillStyle='#0a0810'; c.fillRect(VIEW_W,HUD_H,SEAM,VIEW_H); c.fillStyle=C.thread; c.globalAlpha=0.6+0.3*Math.sin(G.t*3); c.fillRect(VIEW_W+SEAM/2-1,HUD_H,2,VIEW_H); c.globalAlpha=1;
+}
+function drawOverlays(){
+  const c=ctx; c.textAlign='center';
+  // 8-second rescue window
+  const dg=G.p.find(p=>p.dangling), warn=dg||G.strain>0;
+  if(warn){ const left=dg?dg.dangleT:rescueWindow()-G.strain, tot=rescueWindow(), o=dg?G.p[1-dg.id]:null;
+    c.fillStyle='rgba(20,4,4,.82)'; rr(c,W/2-290,HUD_H+48,580,74,10); c.fill(); c.strokeStyle=left<3?'#ff4a3a':C.thread; c.lineWidth=2; rr(c,W/2-290,HUD_H+48,580,74,10); c.stroke();
+    c.fillStyle='#fff'; c.font='bold 17px '+FONT_UI; c.fillText(dg?dg.name.toUpperCase()+' IS IN THE VOID':'SOUL-THREAD OVERSTRETCHED',W/2-30,HUD_H+76);
+    c.font='13px '+FONT_UI; c.fillStyle=C.thread; c.fillText(dg?(o.id?'Lyra: hold I to reel — or press K (Rewind Tether)':'Kaelen: hold R to reel her back'):'Close the distance or the timeline resets',W/2-30,HUD_H+100);
+    c.font='bold 34px '+FONT_T; c.fillStyle=left<3?'#ff6a4a':'#fff'; c.fillText(left.toFixed(1),W/2+238,HUD_H+97);
+    c.fillStyle='rgba(255,255,255,.2)'; c.fillRect(W/2-270,HUD_H+110,460,5); c.fillStyle=left<3?'#ff4a3a':C.thread; c.fillRect(W/2-270,HUD_H+110,460*clamp(left/tot,0,1),5); }
+  // boss bar
+  const b=G.boss; if(b&&!b.dead){ const bw=520,bx=W/2-bw/2,by=H-34; c.fillStyle='rgba(0,0,0,.7)'; rr(c,bx-8,by-20,bw+16,40,8); c.fill();
+    c.fillStyle='#2a1848'; c.fillRect(bx,by,bw,10); c.fillStyle=b.shield?C.violet:C.gold; c.fillRect(bx,by,bw*b.hp/b.max,10); c.strokeStyle='#cbb6ff'; c.lineWidth=1; c.strokeRect(bx,by,bw,10);
+    c.fillStyle='#fff'; c.font='bold 12px '+FONT_UI; c.fillText('VESPERA, THE WEAVER OF ECHOES — '+(b.shield?'SHIELD INVULNERABLE · cross abilities for a PARADOX PULSE':'SHIELD SHATTERED · STRIKE NOW  '+b.down.toFixed(1)+'s'),W/2,by-6); }
+  // hint line
+  else if(!warn){ let txt=null; const ax=G.mode==='solo'?G.p[G.active].x:Math.max(G.p[0].x,G.p[1].x), tx=ax/TS;
+    if(G.surge&&G.surge.done) txt='The sector has unraveled beyond your Anchor Points. Press BACKSPACE to rewind the sector and try again.';
+    else for(const h of L.hints) if(tx>=h[0]&&tx<h[1]){ txt=h[2](G.mode); break; }
+    if(txt){ c.font='13px '+FONT_UI; c.fillStyle='rgba(8,6,16,.78)'; rr(c,W/2-470,H-62,940,52,10); c.fill(); c.strokeStyle='rgba(255,224,138,.35)'; c.lineWidth=1; rr(c,W/2-470,H-62,940,52,10); c.stroke(); c.fillStyle='#f6ecd6'; wrapText(c,txt,W/2,H-41,900,18); } }
+  if(G.boss&&!G.boss.dead&&G.levelTime<14&&!warn){ c.font='13px '+FONT_UI; c.fillStyle='rgba(8,6,16,.78)'; rr(c,W/2-470,HUD_H+44,940,52,10); c.fill(); c.fillStyle='#f6ecd6'; wrapText(c,L.hints[0][2](G.mode),W/2,HUD_H+65,900,18); }
+  // banner
+  if(G.banner){ const bn=G.banner, a=clamp(Math.min(bn.t,bn.max-bn.t)*3,0,1); c.globalAlpha=a; c.fillStyle='rgba(6,4,12,.72)'; c.fillRect(0,HUD_H+150,W,84); c.fillStyle=C.gold; c.fillRect(0,HUD_H+150,W,2); c.fillRect(0,HUD_H+232,W,2);
+    c.font='bold 30px '+FONT_T; c.fillStyle='#fff3d0'; c.fillText(bn.text,W/2,HUD_H+190); c.font='14px '+FONT_UI; c.fillStyle=C.thread; c.fillText(bn.sub,W/2,HUD_H+216); c.globalAlpha=1; }
+  if(G.flash>0){ c.fillStyle='rgba(255,255,255,'+clamp(G.flash,0,1)*0.8+')'; c.fillRect(0,0,W,H); }
+  c.textAlign='right'; c.font='10px '+FONT_UI; c.fillStyle='rgba(255,255,255,.45)'; c.fillText('Esc pause/controls · M '+(muted?'unmute':'mute'),W-10,H-6);
+}
+function renderPlay(){ drawView(0); drawView(1); drawHUD(); drawOverlays(); }
+
+/* ---------- 9. SCREENS ---------- */
+function button(x,y,w,h,label,on,fn,sub){
+  const c=ctx; c.fillStyle=on?'rgba(255,215,106,.18)':'rgba(255,255,255,.05)'; rr(c,x,y,w,h,9); c.fill(); c.strokeStyle=on?C.gold:'rgba(255,255,255,.25)'; c.lineWidth=on?2:1; rr(c,x,y,w,h,9); c.stroke();
+  c.textAlign='center'; c.fillStyle=on?'#fff3d0':'rgba(255,255,255,.8)'; c.font='bold 15px '+FONT_UI; c.fillText(label,x+w/2,y+(sub?h/2-2:h/2+5)); if(sub){ c.font='11px '+FONT_UI; c.fillStyle='rgba(255,255,255,.6)'; c.fillText(sub,x+w/2,y+h/2+15); }
+  G.btns.push({x,y,w,h,fn});
+}
+function titleBg(t){
+  drawBg(ctx,'future',t*20,0,0,W/2,H,t); drawBg(ctx,'past',t*20,W/2,0,W/2,H,t);
+  ctx.fillStyle='rgba(5,4,10,.55)'; ctx.fillRect(0,0,W,H);
+  ctx.save(); ctx.shadowColor=C.thread; ctx.shadowBlur=18; ctx.strokeStyle=C.thread; ctx.lineWidth=2.5; ctx.beginPath(); ctx.moveTo(W/2,0); for(let y=0;y<=H;y+=20) ctx.lineTo(W/2+Math.sin(y*0.02+t*2)*10,y); ctx.stroke(); ctx.restore();
+}
+function drawTitle(){
+  const c=ctx,t=performance.now()/1000; titleBg(t); G.btns=[];
+  c.textAlign='center'; c.save(); c.shadowColor=C.gold; c.shadowBlur=30; c.font='bold 84px '+FONT_T;
+  const g=c.createLinearGradient(300,0,980,0); g.addColorStop(0,C.fire); g.addColorStop(0.45,C.gold); g.addColorStop(0.55,C.gold); g.addColorStop(1,C.cyan); c.fillStyle=g; c.fillText('CHRONO-WEAVE',W/2,150); c.restore();
+  c.font='italic 20px '+FONT_T; c.fillStyle='#f6ecd6'; c.fillText('Two timelines. One thread. Stitch reality before it unravels.',W/2,190);
+  c.save(); c.translate(150,330); c.scale(3,3); drawKaelen(c,{x:0,y:0,face:1,gd:1,vx:0,onGround:true,anim:t,swing:0,dash:0},false); c.restore(); c.save(); c.translate(W-150,330); c.scale(3,3); drawLyra(c,{x:0,y:0,face:-1,gd:1,vx:0,anim:t,swing:0},false); c.restore();
+  c.font='bold 12px '+FONT_UI; c.fillStyle='rgba(255,255,255,.7)'; c.fillText('GAME MODE',W/2,238);
+  button(W/2-310,250,300,58,'[1]  Solo · dual control',G.mode==='solo',()=>G.mode='solo','Play both Archivists — swap with TAB');
+  button(W/2+10,250,300,58,'[2]  Local co-op · 2 players',G.mode==='duo',()=>G.mode='duo','Kaelen WASD+FGH · Lyra arrows+JKL');
+  c.font='bold 12px '+FONT_UI; c.fillStyle='rgba(255,255,255,.7)'; c.fillText('MODIFIER',W/2,338);
+  button(W/2-310,350,620,46,'[S]  Fractured Speedrun: '+(G.speedrun?'ON':'OFF'),G.speedrun,()=>G.speedrun=!G.speedrun,'6:00 Decay Timer, faster Hollow Ticks, shorter cooldowns, run clock');
+  c.font='bold 12px '+FONT_UI; c.fillStyle='rgba(255,255,255,.7)'; c.fillText('RELIC THREAD  (← →)  — alters ability synergies',W/2,426);
+  const rw=150; button(W/2-390,438,rw,70,'None',G.relic===-1,()=>G.relic=-1,'Standard run');
+  RELICS.forEach((r,i)=>{ const open=relicOpen(i), x=W/2-390+(i+1)*(rw+7); button(x,438,rw,70,open?r.name:'🔒 '+r.name,G.relic===i,()=>{ if(open) G.relic=i; },open?'':r.need); });
+  c.font='12px '+FONT_UI; c.fillStyle=C.thread; c.fillText(G.relic>=0?RELICS[G.relic].name+': '+RELICS[G.relic].desc:'Relic Threads unlock as you free Scholars, anchor Looms and defeat Vespera.  [U] unlocks all for testing.',W/2,530);
+  button(W/2-150,556,300,58,'ENTER  ·  Begin the Weave',true,()=>startRun());
+  c.font='12px '+FONT_UI; c.fillStyle='rgba(255,255,255,.6)';
+  c.fillText((SAVE.best?'Best run '+fmtTime(SAVE.best)+'   ':'')+(SAVE.bestSpeed?'Best Fractured Speedrun '+fmtTime(SAVE.bestSpeed)+'   ':'')+'Scholars freed all-time: '+SAVE.scholars,W/2,646);
+  c.fillText('Keyboard game — click the game once so it receives your keys.',W/2,672);
+}
+function stepTitle(){
+  if(pressed.Digit1) G.mode='solo'; if(pressed.Digit2) G.mode='duo'; if(pressed.KeyS) G.speedrun=!G.speedrun;
+  if(pressed.KeyU){ SAVE.all=!SAVE.all; save(); if(!SAVE.all&&G.relic>=0&&!relicOpen(G.relic)) G.relic=-1; }
+  const d=(pressed.ArrowRight?1:0)-(pressed.ArrowLeft?1:0);
+  if(d){ let r=G.relic; for(let i=0;i<6;i++){ r+=d; if(r<-1) r=RELICS.length-1; if(r>=RELICS.length) r=-1; if(r===-1||relicOpen(r)) break; } G.relic=r; }
+  if(pressed.Enter||pressed.Space) startRun();
+}
+function panel(title,lines,footer){
+  const c=ctx; c.fillStyle='rgba(6,4,12,.86)'; c.fillRect(0,0,W,H); c.fillStyle='rgba(20,14,30,.95)'; rr(c,120,50,W-240,H-100,14); c.fill(); c.strokeStyle=C.gold; c.lineWidth=2; rr(c,120,50,W-240,H-100,14); c.stroke();
+  c.textAlign='center'; c.font='bold 32px '+FONT_T; c.fillStyle=C.gold; c.fillText(title,W/2,100);
+  let y=136; c.textAlign='left';
+  for(const ln of lines){ if(ln===''){ y+=8; continue; }
+    if(ln[0]==='#'){ c.font='bold 14px '+FONT_UI; c.fillStyle=ln[1]==='K'?C.amber:ln[1]==='L'?C.cyan:C.thread; c.fillText(ln.slice(2),160,y+2); y+=22; }
+    else { c.font='14px '+FONT_UI; c.fillStyle='#efe6d2'; y=wrapText(c,ln,160,y,W-320,19)+2; } }
+  c.textAlign='center'; c.font='bold 15px '+FONT_UI; c.fillStyle='#fff'; c.fillText(footer,W/2,H-72);
+}
+const CONTROL_LINES=()=>[
+  '#KKAELEN — Vanguard of Rust (left view: the ruined future)',
+  (G.mode==='duo'?'Move A / D · Jump W · ':'')+'F Pendulum Hammer · G Stasis Slam — freezes nearby enemies and falling debris for 4s · H Forward Surge — dash that smashes reinforced barriers and launches anvils · R (hold) reel Lyra out of the void',
+  '#LLYRA — Weaver of Silk (right view: the pristine past)',
+  (G.mode==='duo'?'Move ← / → · Jump ↑ · ':'')+'J Chronal Loom-Bow · K Rewind Tether — pulls Kaelen along the Soul-Thread, rewinds broken spans and anvils, reels him from the void · L Echo Bloom — a decoy from 5s ago that holds plates and distracts enemies · I (hold) reel Kaelen out of the void',
+  G.mode==='solo'?'#TSOLO DUAL CONTROL':'#TSHARED',
+  G.mode==='solo'?'Move A/D or ←/→ · Jump W / ↑ / Space · TAB or Q swap Archivist · E partner follow / hold. Ability keys always belong to their Archivist, so you can cross G/H with K/L at any time.':'Both players share one keyboard. Esc pauses.',
+  '#TPARADOX PULSE',
+  'Use any Kaelen ability (G/H) and any Lyra ability (K/L) within 2 seconds and close together. It destroys Hollow Ticks and is the only thing that shatters Vespera\'s shield.',
+];
+function drawStory(){ titleBg(performance.now()/1000);
+  panel('THE MERIDIAN CITADEL',[
+    'You are Temporal Archivists of the Meridian Citadel, a clockwork-and-glass metropolis hung inside a fractured rift where past, present and future collide. A rogue anomaly — the Great Unraveling — is erasing whole districts into white static.',
+    '#TMISSION',
+    'Cross five sectors and anchor the five Prime Looms. In each sector: align temporal gears to restore erased bridges, free Chronos Scholars from looping time pockets (+0:20 each), destroy the Rift Guardian for its Aether Spool, then bring the Spool and both Archivists to the Loom. Then face Vespera, the Weaver of Echoes.',
+    '#TRULES',
+    '12-minute Decay Timer per sector. At 0:00 a Chrono-Surge permanently erases every platform that is not near an activated Anchor Point.',
+    'One Soul-Thread links you. Stray too far apart, or leave a partner in the void for more than 8 seconds, and the timeline resets to the last Anchor Point.',
+    ''].concat(CONTROL_LINES()),'ENTER — step into the rift');
+}
+function drawPause(){ renderPlay();
+  panel('PAUSED — CONTROLS',CONTROL_LINES().concat(['','#TOTHER','Esc / P resume · M mute · Backspace restart sector · T return to title','Test shortcuts: 9 drops the Decay Timer to 0:10 (watch a Chrono-Surge) · 0 completes the current sector / defeats Vespera']),'ESC — resume');
+}
+function drawClear(){ renderPlay();
+  const lines=['Prime Loom '+G.looms+' of 5 anchored.','','Sector time: '+fmtTime(G.levelTime)+'   ·   Decay Timer remaining: '+fmtTime(G.decay),'Scholars freed this run: '+G.stats.scholars+'   ·   Timeline resets: '+G.stats.resets+'   ·   Rewound by enemies: '+G.stats.rewinds+'   ·   Paradox Pulses: '+G.stats.paradox,''];
+  lines.push(G.li===4?'#TThe five Looms hold — but the thread leads into the heart of the Unraveling. Vespera is waiting.':'#TThe thread pulls onward to Sector '+ROMAN[G.li+1]+'.');
+  panel('SECTOR '+L.num+' STABILIZED',lines,'ENTER — continue');
+}
+function drawVictory(){ titleBg(performance.now()/1000);
+  const lines=['Vespera, the Weaver of Echoes, is undone. Five Prime Looms hold the Meridian Citadel together, and the white static recedes.','',
+    'Run time: '+fmtTime(G.runTime)+(G.speedrun?'  (Fractured Speedrun)':''),'Scholars freed: '+G.stats.scholars+' of 5   ·   Timeline resets: '+G.stats.resets+'   ·   Times rewound: '+G.stats.rewinds+'   ·   Paradox Pulses: '+G.stats.paradox,''];
+  if(G.unlocked.length) lines.push('#TRelic Threads unlocked: '+G.unlocked.join(', '));
+  lines.push('Try another run with a Relic Thread or the Fractured Speedrun modifier.');
+  panel('REALITY STITCHED',lines,'ENTER — return to title');
+}
+
+/* ---------- 10. MAIN LOOP ---------- */
+function step(dt){
+  if(clickPos){ if(G.state==='title') for(const b of G.btns) if(clickPos.x>=b.x&&clickPos.x<=b.x+b.w&&clickPos.y>=b.y&&clickPos.y<=b.y+b.h){ b.fn(); break; } clickPos=null; }
+  switch(G.state){
+    case 'title': stepTitle(); break;
+    case 'story': if(pressed.Enter||pressed.Space) G.state='play'; break;
+    case 'play': stepPlay(dt); break;
+    case 'pause': if(pressed.Escape||pressed.KeyP||pressed.Enter) G.state='play'; if(pressed.KeyM) muted=!muted; if(pressed.Backspace){ loadLevel(G.li); G.state='play'; } if(pressed.KeyT) G.state='title'; break;
+    case 'clear': if(pressed.Enter||pressed.Space) nextLevel(); break;
+    case 'victory': if(pressed.Enter||pressed.Space) G.state='title'; break;
+  }
+}
+function render(){
+  ctx.setTransform(SC,0,0,SC,0,0); ctx.clearRect(0,0,W,H);
+  switch(G.state){
+    case 'title': drawTitle(); break;
+    case 'story': drawStory(); break;
+    case 'play': renderPlay(); break;
+    case 'pause': drawPause(); break;
+    case 'clear': drawClear(); break;
+    case 'victory': drawVictory(); break;
+  }
+  ctx.textAlign='left'; ctx.font='bold 11px '+FONT_UI; ctx.fillStyle='rgba(0,0,0,.6)'; ctx.fillText('Made by Synchronous Labs',11,H-6); ctx.fillStyle='rgba(255,224,138,.8)'; ctx.fillText('Made by Synchronous Labs',10,H-7);
+}
+let last=0;
+function frame(ts){
+  const dt=clamp((ts-last)/1000||0.016,0.001,0.034); last=ts;
+  step(dt); render();
+  for(const k in pressed) delete pressed[k];
+  requestAnimationFrame(frame);
+}
+window.CW={G,keys,pressed,SAVE,step,render,loadLevel,startRun,solidTile,get L(){return L;}};   // exposed for testing
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
