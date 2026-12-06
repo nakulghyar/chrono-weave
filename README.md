@@ -17,6 +17,11 @@ Open `index.html` in any desktop browser, or visit the deployed site. Click the 
 
 Solo mode: move with A/D or arrows, Tab swaps Archivist, E toggles follow/hold. Esc shows all controls.
 
+## Versions
+
+- `main`: current build (fantasy-arcade UI, parallax title and loading screens).
+- `backup/v1-prototype`: the original prototype. See `ROLLBACK.md` to restore it.
+
 ## Deploy
 
 Static site, no build step. On Vercel: import this repo with Framework Preset **Other** and click Deploy.
